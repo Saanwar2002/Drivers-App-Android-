@@ -24,6 +24,7 @@ import com.example.data.model.VehicleTypeConfig
 import com.example.data.model.VerificationDoc
 import com.example.data.model.defaultVehicleTypes
 import com.example.data.model.defaultWeeklySchedule
+import com.example.data.model.normalizeLegacyVehicleCategory
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
@@ -155,13 +156,20 @@ class DriverFirestoreRepository(private val context: Context) {
                 val taxiComingSoon = taxiMode == "coming_soon" ||
                     (snap.getBoolean("taxiComingSoon") ?: false) ||
                     snap.get("showBookTaxiButton")?.toString() == "coming_soon"
+                val requiredTermsVersion = (
+                    snap.getString("driverTermsVersion")
+                        ?: snap.getString("currentTermsVersion")
+                        ?: snap.getString("termsVersion")
+                        ?: snap.getString("legalTermsVersion")
+                )?.trim()?.takeIf { it.isNotBlank() }
                 trySend(
                     GlobalPlatformStatus(
                         maintenanceMode = maint,
                         maintenanceMessage = msg,
                         taxiComingSoon = taxiComingSoon,
                         taxiComingSoonTitle = snap.getString("taxiComingSoonTitle"),
-                        taxiComingSoonMessage = snap.getString("taxiComingSoonMessage")
+                        taxiComingSoonMessage = snap.getString("taxiComingSoonMessage"),
+                        requiredTermsVersion = requiredTermsVersion
                     )
                 )
             }
@@ -433,6 +441,7 @@ class DriverFirestoreRepository(private val context: Context) {
         vehicleCategory: String,
         vehicleCategories: List<String>,
         isPetFriendly: Boolean,
+        isOnBreak: Boolean = false,
         isStackingEnabled: Boolean? = null,
         isLastJob: Boolean? = null,
         destinationModeActive: Boolean? = null,
@@ -443,6 +452,12 @@ class DriverFirestoreRepository(private val context: Context) {
         dropoffLat: Double? = null,
         dropoffLng: Double? = null
     ): Result<Unit> {
+        val nowMs = System.currentTimeMillis()
+        val normalizedCats = vehicleCategories
+            .map { normalizeLegacyVehicleCategory(it) }
+            .distinct()
+            .ifEmpty { listOf("standard") }
+        val normalizedPrimary = normalizeLegacyVehicleCategory(vehicleCategory)
         val payload = hashMapOf<String, Any>(
             "driverId" to uid,
             "lat" to lat,
@@ -450,14 +465,20 @@ class DriverFirestoreRepository(private val context: Context) {
             "heading" to heading.toDouble(),
             "speed" to speedMps.toDouble(),
             "isOnline" to isOnline,
+            "onBreak" to isOnBreak,
             "driverName" to driverName,
-            "vehicleCategory" to vehicleCategory,
-            "vehicleCategories" to vehicleCategories.ifEmpty { listOf("standard") },
+            "vehicleCategory" to normalizedPrimary,
+            "vehicleCategories" to normalizedCats,
             "isPetFriendly" to isPetFriendly,
+            "lastHeartbeatAtMs" to nowMs,
             "updatedAt" to FieldValue.serverTimestamp()
         )
         if (!isOnRide) {
-            payload["status"] = if (isOnline) "available" else "offline"
+            payload["status"] = when {
+                !isOnline -> "offline"
+                isOnBreak -> "busy"
+                else -> "available"
+            }
         }
         isStackingEnabled?.let { payload["isStackingEnabled"] = it }
         isLastJob?.let { payload["isLastJob"] = it }
@@ -479,10 +500,17 @@ class DriverFirestoreRepository(private val context: Context) {
                         "driverId" to uid,
                         "online" to isOnline,
                         "isOnline" to isOnline,
-                        "isBusy" to isOnRide,
-                        "status" to if (!isOnline) "offline" else if (isOnRide) "on_ride" else "online",
+                        "isBusy" to (isOnRide || isOnBreak),
+                        "onBreak" to isOnBreak,
+                        "status" to when {
+                            !isOnline -> "offline"
+                            isOnBreak -> "busy"
+                            isOnRide -> "on_ride"
+                            else -> "online"
+                        },
                         "lat" to lat,
                         "lng" to lng,
+                        "lastHeartbeatAtMs" to nowMs,
                         "updatedAt" to FieldValue.serverTimestamp()
                     ),
                     SetOptions.merge()
@@ -533,83 +561,6 @@ class DriverFirestoreRepository(private val context: Context) {
         }
     }
 
-    /**
-     * Rule-compliant Firestore transaction fallback when accepting a ride that already has
-     * `status == "offered"` and `assignedDriverId == driverUid` (which causes `POST /api/rides/accept`
-     * to return 409 because `assignedDriverId` is pre-populated during offer dispatch).
-     * Strictly updates ONLY `['status', 'driverId', 'assignedDriverId', 'updatedAt']` per `firestore.rules`.
-     */
-    suspend fun claimOfferedRideTransaction(
-        rideId: String,
-        driverUid: String,
-        passengerId: String?,
-        dropoffLat: Double?,
-        dropoffLng: Double?,
-        isStacked: Boolean
-    ): Result<Unit> {
-        return safeFirestoreWrite("claimOfferedRideTransaction", "ride_requests/$rideId") {
-            val rideRef = db.collection("ride_requests").document(rideId)
-            db.runTransaction { tx ->
-                val snap = tx.get(rideRef)
-                if (!snap.exists()) throw IllegalStateException("Ride request not found")
-                val status = snap.getString("status")?.lowercase() ?: ""
-                if (status !in setOf("pending", "searching", "offered")) {
-                    throw IllegalStateException("Ride is no longer available")
-                }
-                val existingDriverId = snap.getString("driverId")
-                val existingAssigned = snap.getString("assignedDriverId")
-                if (!existingDriverId.isNullOrBlank() && existingDriverId != driverUid) {
-                    throw IllegalStateException("Ride has already been accepted by another driver")
-                }
-                if (!existingAssigned.isNullOrBlank() && existingAssigned != driverUid) {
-                    throw IllegalStateException("Ride is currently offered to another driver")
-                }
-                tx.update(
-                    rideRef,
-                    mapOf(
-                        "status" to "accepted",
-                        "driverId" to driverUid,
-                        "assignedDriverId" to driverUid,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-            }.await()
-
-            val trackingPatch = hashMapOf<String, Any>(
-                "driverId" to driverUid,
-                "status" to "on_ride",
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (!isStacked) {
-                trackingPatch["activeRideId"] = rideId
-                if (!passengerId.isNullOrBlank()) {
-                    trackingPatch["passengerId"] = passengerId
-                    trackingPatch["riderId"] = passengerId
-                }
-            } else {
-                trackingPatch["isStackingEnabled"] = false
-            }
-            if (dropoffLat != null && dropoffLng != null && (dropoffLat != 0.0 || dropoffLng != 0.0)) {
-                trackingPatch["dropoffLat"] = dropoffLat
-                trackingPatch["dropoffLng"] = dropoffLng
-            }
-            db.collection("live_tracking").document(driverUid)
-                .set(trackingPatch, SetOptions.merge()).await()
-
-            db.collection("driver_status").document(driverUid)
-                .set(
-                    mapOf(
-                        "status" to "busy",
-                        "isBusy" to true,
-                        "currentRideId" to rideId,
-                        "pendingRideId" to FieldValue.delete(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    ),
-                    SetOptions.merge()
-                ).await()
-        }
-    }
-
     suspend fun syncActiveRideDropoff(
         uid: String,
         dropoffLat: Double,
@@ -631,9 +582,11 @@ class DriverFirestoreRepository(private val context: Context) {
 
     /**
      * Toggles temporary Coffee Break / Pause New Requests without stopping GPS tracking or ending shift streak.
-     * Marks `driver_status/{uid}` as `busy` (preventing new dispatch offers) and restores `online` on resume.
+     * Marks both `driver_status/{uid}` and `live_tracking/{uid}` with `onBreak` and `busy` status
+     * so dispatch skips the driver until break ends.
      */
     suspend fun setDriverBreakStatus(uid: String, onBreak: Boolean): Result<Unit> {
+        val nowMs = System.currentTimeMillis()
         return safeFirestoreWrite("setDriverBreakStatus", "driver_status/$uid") {
             db.collection("driver_status").document(uid)
                 .set(
@@ -641,6 +594,7 @@ class DriverFirestoreRepository(private val context: Context) {
                         "status" to if (onBreak) "busy" else "online",
                         "isBusy" to onBreak,
                         "onBreak" to onBreak,
+                        "lastHeartbeatAtMs" to nowMs,
                         "updatedAt" to FieldValue.serverTimestamp()
                     ),
                     SetOptions.merge()
@@ -649,6 +603,8 @@ class DriverFirestoreRepository(private val context: Context) {
                 .set(
                     mapOf(
                         "status" to if (onBreak) "busy" else "available",
+                        "onBreak" to onBreak,
+                        "lastHeartbeatAtMs" to nowMs,
                         "updatedAt" to FieldValue.serverTimestamp()
                     ),
                     SetOptions.merge()
@@ -1021,10 +977,13 @@ class DriverFirestoreRepository(private val context: Context) {
         val subType = doc.getString("subscriptionType")
             ?: if (goldActive) "driver_gold" else null
 
-        val rawCategories = (doc.get("vehicleCategories") as? List<*>)
+        val rawCategories = ((doc.get("vehicleCategories") as? List<*>)
             ?.mapNotNull { it?.toString() }
             ?.filter { it.isNotBlank() }
-            ?: listOf(doc.getString("vehicleCategory") ?: "standard")
+            ?: listOf(doc.getString("vehicleCategory") ?: "standard"))
+            .map { normalizeLegacyVehicleCategory(it) }
+            .distinct()
+            .ifEmpty { listOf("standard") }
 
         val rawCapabilities = (doc.get("capabilities") as? List<*>)
             ?.mapNotNull { it?.toString()?.trim() }
@@ -1058,12 +1017,14 @@ class DriverFirestoreRepository(private val context: Context) {
             avgResponseSeconds = doc.getDouble("avgResponseSeconds") ?: 4.2,
             totalRides = (doc.getLong("totalRides") ?: 0L).toInt(),
             stripeAccountId = doc.getString("stripeAccountId"),
+            chargesEnabled = doc.getBoolean("chargesEnabled"),
+            payoutsEnabled = doc.getBoolean("payoutsEnabled"),
             pendingPlatformFees = doc.getDouble("pendingPlatformFees") ?: 0.0,
             subscriptionType = subType,
             subscriptionStatus = doc.getString("subscriptionStatus") ?: goldSub?.get("status")?.toString(),
             earningsReportExport = doc.getBoolean("earningsReportExport") ?: false,
             referralCode = doc.getString("referralCode") ?: "AR-${doc.id.take(6).uppercase()}",
-            vehicleCategory = doc.getString("vehicleCategory") ?: rawCategories.firstOrNull() ?: "standard",
+            vehicleCategory = normalizeLegacyVehicleCategory(doc.getString("vehicleCategory") ?: rawCategories.firstOrNull() ?: "standard"),
             vehicleCategories = rawCategories,
             vehicleMake = doc.getString("vehicleMake") ?: "",
             vehicleModel = doc.getString("vehicleModel") ?: doc.getString("carModel") ?: "",
@@ -1150,6 +1111,18 @@ class DriverFirestoreRepository(private val context: Context) {
             ?: dropoffMap?.get("address")?.toString()
             ?: "Dropoff location"
 
+        val declinedListA = (doc.get("declinedBy") as? List<*>)?.mapNotNull { it?.toString()?.trim() }.orEmpty()
+        val declinedListB = (doc.get("declinedDriverIds") as? List<*>)?.mapNotNull { it?.toString()?.trim() }.orEmpty()
+        val mergedDeclined = (declinedListA + declinedListB).filter { it.isNotBlank() }.distinct()
+        val rawTip = doc.getDouble("tipAmount") ?: 0.0
+        val clampedTip = rawTip.coerceIn(0.0, 50.0)
+        val priorityFeeVal = doc.getDouble("priorityFee") ?: 0.0
+        val petFeeVal = doc.getDouble("petFee") ?: 0.0
+        val isPetFriendlyFlag = (doc.getBoolean("isPetFriendly")
+            ?: doc.getBoolean("petFriendly")
+            ?: false) || petFeeVal > 0.0
+        val isPriorityFlag = (doc.getBoolean("isPriority") ?: false) || priorityFeeVal > 0.0
+
         return RideRequest(
             id = doc.id,
             status = doc.getString("status") ?: "pending",
@@ -1181,7 +1154,7 @@ class DriverFirestoreRepository(private val context: Context) {
             surgeMultiplier = doc.getDouble("surgeMultiplier") ?: 1.0,
             surgeModel = doc.getString("surgeModel") ?: "multiplier",
             surgeFixedAmount = doc.getDouble("surgeFixedAmount") ?: doc.getDouble("surgeFixed") ?: 0.0,
-            vehicleCategory = doc.getString("vehicleCategory") ?: doc.getString("carCategory") ?: "standard",
+            vehicleCategory = normalizeLegacyVehicleCategory(doc.getString("vehicleCategory") ?: doc.getString("carCategory") ?: "standard"),
             distanceMiles = doc.getDouble("distanceMiles") ?: doc.getDouble("distance") ?: 0.0,
             durationMinutes = (doc.getLong("durationMinutes") ?: doc.getLong("etaMinutes") ?: 0L).toInt(),
             paymentMethod = doc.getString("paymentMethod") ?: "card",
@@ -1192,7 +1165,7 @@ class DriverFirestoreRepository(private val context: Context) {
             finalFare = doc.getDouble("finalFare"),
             totalFare = doc.getDouble("totalFare"),
             totalFarePaid = doc.getDouble("totalFarePaid"),
-            tipAmount = doc.getDouble("tipAmount") ?: 0.0,
+            tipAmount = clampedTip,
             platformFee = doc.getDouble("platformFee"),
             calculatedPlatformFee = doc.getDouble("calculatedPlatformFee"),
             commissionAmount = doc.getDouble("commissionAmount"),
@@ -1211,10 +1184,21 @@ class DriverFirestoreRepository(private val context: Context) {
             isModifiedByPassenger = doc.getBoolean("isModifiedByPassenger") ?: false,
             cancelledBy = doc.getString("cancelledBy"),
             cancellationFee = doc.getDouble("cancellationFee") ?: 0.0,
-            priorityFee = doc.getDouble("priorityFee") ?: 0.0,
+            isPriority = isPriorityFlag,
+            priorityFee = priorityFeeVal,
+            isPetFriendly = isPetFriendlyFlag,
+            petFee = petFeeVal,
             abandonmentFee = doc.getDouble("abandonmentFee") ?: 0.0,
             cashCollected = doc.getDouble("cashCollected"),
-            unpaidBalance = doc.getDouble("unpaidBalance") ?: 0.0
+            unpaidBalance = doc.getDouble("unpaidBalance") ?: 0.0,
+            declinedBy = mergedDeclined,
+            dispatchMode = doc.getString("dispatchMode"),
+            journeyRevision = (doc.getLong("journeyRevision") ?: 0L).toInt(),
+            previousFareEstimate = doc.getDouble("previousFareEstimate"),
+            fareDeltaGbp = doc.getDouble("fareDeltaGbp"),
+            lastPassengerEditSummary = doc.getString("lastPassengerEditSummary"),
+            routePricingMode = doc.getString("routePricingMode"),
+            stopCount = stops.size
         )
     }
 
@@ -1247,25 +1231,46 @@ class DriverFirestoreRepository(private val context: Context) {
             ?: 0.10
 
         val rawVehicleTypes = (doc.get("vehicleTypes") as? List<Map<String, Any?>>).orEmpty()
+        val rawMultipliers = doc.get("vehicleMultipliers") as? Map<*, *>
         val parsedVehicleTypes = rawVehicleTypes.mapNotNull { m ->
-            val id = m["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val rawId = m["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val id = normalizeLegacyVehicleCategory(rawId)
             val name = m["name"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: id.replaceFirstChar { it.uppercase() }
             val mult = (m["multiplier"] as? Number)?.toDouble() ?: 1.0
             VehicleTypeConfig(id = id, name = name, multiplier = mult)
-        }.ifEmpty { defaultVehicleTypes() }
+        }.ifEmpty {
+            if (rawMultipliers != null && rawMultipliers.isNotEmpty()) {
+                defaultVehicleTypes().map { base ->
+                    val overrideMult = (rawMultipliers[base.id] as? Number)?.toDouble()
+                    if (overrideMult != null && overrideMult > 0.0) base.copy(multiplier = overrideMult) else base
+                }
+            } else {
+                defaultVehicleTypes()
+            }
+        }
+
+        val freeWaitMinutes = (doc.getLong("freeWaitMinutes") ?: 3L).toInt().coerceAtLeast(0)
+        val freeWaitSeconds = (doc.getLong("freeWaitSeconds") ?: (freeWaitMinutes * 60L)).toInt().coerceAtLeast(0)
 
         return RidePlatformConfig(
-            baseFare = doc.getDouble("baseFare") ?: 2.5,
-            distanceRate = doc.getDouble("distanceRate") ?: 1.2,
+            baseFare = doc.getDouble("baseFare") ?: 3.5,
+            distanceRate = doc.getDouble("distanceRate") ?: 1.3,
             timeRate = doc.getDouble("timeRate") ?: 0.15,
             waitRatePerMinute = doc.getDouble("waitRatePerMinute") ?: 0.25,
             minFare = doc.getDouble("minFare") ?: 5.0,
             priorityFee = doc.getDouble("priorityFee") ?: 3.0,
+            petFee = doc.getDouble("petFee") ?: 3.0,
+            maxTipGbp = (doc.getDouble("maxTipGbp") ?: 50.0).coerceIn(0.0, 50.0),
             commissionRate = rawCommissionRate,
             goldCommissionRate = rawGoldRate,
             fixedTripFee = doc.getDouble("fixedTripFee") ?: 0.0,
             maxDailyDriverHours = doc.getDouble("maxDailyDriverHours") ?: 10.0,
-            freeWaitSeconds = (doc.getLong("freeWaitSeconds") ?: 180L).toInt(),
+            freeWaitMinutes = freeWaitMinutes,
+            freeWaitSeconds = freeWaitSeconds,
+            driverWaitTimeLimitMins = (doc.getLong("driverWaitTimeLimitMins") ?: 5L).toInt().coerceAtLeast(1),
+            abandonmentFee = doc.getDouble("abandonmentFee") ?: 5.0,
+            maxPendingPlatformFeesGbp = doc.getDouble("maxPendingPlatformFeesGbp") ?: 50.0,
+            allowMidJourneyEdits = doc.getBoolean("allowMidJourneyEdits") ?: true,
             dispatchRadiusMiles = doc.getDouble("dispatchRadiusMiles") ?: 15.0,
             dispatchTimeoutSeconds = (doc.getLong("dispatchTimeoutSeconds") ?: 15L).toInt().coerceIn(5, 60),
             autoDispatchEnabled = doc.getBoolean("autoDispatchEnabled") ?: true,

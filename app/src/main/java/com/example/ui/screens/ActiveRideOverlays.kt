@@ -58,12 +58,15 @@ import androidx.compose.material.icons.rounded.Payments
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Report
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Train
 import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -78,6 +81,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -107,6 +112,7 @@ import com.example.data.model.ChatMessage
 import com.example.data.model.FallbackFareConfig
 import com.example.data.model.RideRequest
 import com.example.data.model.RideStop
+import com.example.data.model.normalizeLegacyVehicleCategory
 import com.example.data.model.resolveRideFinancialSummary
 import com.example.service.ExternalIntentHelpers
 import com.example.service.OfferIntelligenceHelper
@@ -170,7 +176,23 @@ fun IncomingRideOfferOverlay(
             .border(1.5.dp, AnyRollerGreen.copy(alpha = 0.7f), RoundedCornerShape(24.dp))
     ) {
         Column(modifier = Modifier.padding(18.dp)) {
-            // Highlight Header
+            // Highlight Header (Rich Offer Badges: Vehicle Tier, Priority, Pet, Stops, Surge, Smart Tag, Payment)
+            val normalizedTier = normalizeLegacyVehicleCategory(offer.vehicleCategory)
+            val tierBadgeText = when (normalizedTier) {
+                "electric" -> "⚡ ELECTRIC"
+                "6seater" -> "6-SEATER"
+                "8seater" -> "8-SEATER"
+                "wav" -> "♿ WAV"
+                else -> normalizedTier.uppercase()
+            }
+            val effectiveStopsCount = maxOf(offer.stops.size, offer.stopCount)
+            val effectivePetFee = offer.petFee.takeIf { it > 0.0 } ?: 3.0
+            val paymentBadgeLabel = when {
+                offer.paymentMethod.equals("cash", ignoreCase = true) -> "CASH"
+                offer.hasCardOnFile -> "AUTO CARD"
+                else -> "QR / CARD"
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -188,11 +210,59 @@ fun IncomingRideOfferOverlay(
                             .padding(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = offer.vehicleCategory.uppercase(),
+                            text = tierBadgeText,
                             style = MaterialTheme.typography.labelSmall,
                             color = AnyRollerGreen,
                             fontWeight = FontWeight.Bold
                         )
+                    }
+                    if (offer.isPriority || offer.priorityFee > 0.0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(AnyRollerOrange.copy(alpha = 0.24f))
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                                .testTag("offer_priority_badge")
+                        ) {
+                            Text(
+                                text = if (offer.priorityFee > 0.0) "⚡ PRIORITY +£%.2f".format(offer.priorityFee) else "⚡ PRIORITY",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AnyRollerOrange,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                    if (offer.isPetFriendly || offer.petFee > 0.0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(AnyRollerPurple.copy(alpha = 0.22f))
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                                .testTag("offer_pet_badge")
+                        ) {
+                            Text(
+                                text = "🐾 PET (+£%.2f)".format(effectivePetFee),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AnyRollerPurple,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    if (effectiveStopsCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(AnyRollerBlue.copy(alpha = 0.22f))
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                                .testTag("offer_stops_badge")
+                        ) {
+                            Text(
+                                text = "📍 $effectiveStopsCount ${if (effectiveStopsCount == 1) "STOP" else "STOPS"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AnyRollerBlue,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                     val hasFixedSurge = offer.surgeModel == "fixed" && offer.surgeFixedAmount > 0.0
                     val hasMultSurge = offer.surgeModel != "fixed" && offer.surgeMultiplier > 1.0
@@ -241,11 +311,20 @@ fun IncomingRideOfferOverlay(
                     }
                 }
                 Spacer(Modifier.width(6.dp))
-                Text(
-                    text = offer.paymentMethod.uppercase(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = AnyRollerTextMuted
-                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(AnyRollerBgPrimary)
+                        .border(1.dp, AnyRollerBorder, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = paymentBadgeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (offer.hasCardOnFile) AnyRollerGreen else AnyRollerTextSecondary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
 
             Spacer(Modifier.height(14.dp))
@@ -548,7 +627,20 @@ fun StackedRideOfferBanner(
                 )
                 Text("${secondsLeft}s", style = MaterialTheme.typography.labelMedium, color = AnyRollerOrange)
             }
+            val stackedTier = normalizeLegacyVehicleCategory(offer.vehicleCategory)
+            val stackedStops = maxOf(offer.stops.size, offer.stopCount)
+            val stackedPayLabel = when {
+                offer.paymentMethod.equals("cash", ignoreCase = true) -> "CASH"
+                offer.hasCardOnFile -> "AUTO CARD"
+                else -> "QR / CARD"
+            }
             val metaLine = buildList {
+                if (offer.isPriority || offer.priorityFee > 0.0) add("⚡ PRIORITY")
+                if (offer.isPetFriendly || offer.petFee > 0.0) add("🐾 PET")
+                if (stackedStops > 0) add("📍 $stackedStops ${if (stackedStops == 1) "STOP" else "STOPS"}")
+                if (stackedTier == "electric") add("⚡ ELECTRIC") else if (stackedTier != "standard") add(stackedTier.uppercase())
+                add("★ %.1f".format(offer.passengerRating))
+                add(stackedPayLabel)
                 if (intel.estimatedGbpPerHour > 0.0) add("£%.0f/hr".format(intel.estimatedGbpPerHour))
                 if (intel.isHeadingTowardHome) add("Toward Home")
                 else if (intel.compassShort.isNotBlank()) add("Heading ${intel.compassShort}")
@@ -559,7 +651,9 @@ fun StackedRideOfferBanner(
                     text = metaLine,
                     style = MaterialTheme.typography.labelSmall,
                     color = AnyRollerGreen,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Spacer(Modifier.height(4.dp))
@@ -1088,8 +1182,9 @@ fun ActiveTripSheetCard(
                     }
                 }
 
-                // Mid-trip rider abandonment (only after 3+ minutes waiting at stop)
-                if (state.isWaitingAtStop && state.currentStopWaitSeconds >= 180 && state.platformConfig.allowRiderAbandonment) {
+                // Mid-trip rider abandonment (respects live Admin driverWaitTimeLimitMins, floored at 3 min)
+                val abandonThresholdSecs = maxOf(180, state.platformConfig.driverWaitTimeLimitMins * 60)
+                if (state.isWaitingAtStop && state.currentStopWaitSeconds >= abandonThresholdSecs && state.platformConfig.allowRiderAbandonment) {
                     Spacer(Modifier.height(6.dp))
                     OutlinedButton(
                         onClick = {
@@ -1109,7 +1204,7 @@ fun ActiveTripSheetCard(
                     ) {
                         Text(
                             text = if (state.abandonmentWarningSent) {
-                                "Confirm Rider Abandoned Trip"
+                                "Confirm Rider Abandoned (+£%.2f fee)".format(state.platformConfig.abandonmentFee)
                             } else {
                                 "Send Abandonment Warning to Rider"
                             },
@@ -1517,14 +1612,29 @@ fun PaymentHandshakeCard(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val summary = remember(ride, state.activeCommissionRate) {
+    val summary = remember(ride, state.activeCommissionRate, state.platformConfig) {
         resolveRideFinancialSummary(
             ride,
-            FallbackFareConfig(state.activeCommissionRate, state.platformConfig.fixedTripFee)
+            FallbackFareConfig(
+                commissionRate = state.activeCommissionRate,
+                fixedTripFee = state.platformConfig.fixedTripFee,
+                maxTipGbp = state.platformConfig.maxTipGbp,
+                abandonmentFee = state.platformConfig.abandonmentFee
+            )
         )
     }
-    var cashInput by remember(ride.id) { mutableStateOf("%.2f".format(summary.totalFarePaid)) }
-    var forceReason by remember(ride.id) { mutableStateOf("") }
+    var cashInput by remember(ride.id, summary.totalFarePaid) { mutableStateOf("%.2f".format(summary.totalFarePaid)) }
+    var forceReason by remember(ride.id, state.unpaidFareDefaultReason) { mutableStateOf(state.unpaidFareDefaultReason) }
+    var showUnableToPayDialog by remember(ride.id) { mutableStateOf(false) }
+    val unpaidQuickReasons = remember {
+        listOf(
+            "Network / Stripe outage — no cash",
+            "Card declined & passenger has no cash",
+            "Passenger left without paying"
+        )
+    }
+    var selectedUnpaidReason by remember(ride.id) { mutableStateOf(unpaidQuickReasons.first()) }
+    var customUnpaidNote by remember(ride.id) { mutableStateOf("") }
 
     Surface(
         color = AnyRollerBgSecondary,
@@ -1536,7 +1646,7 @@ fun PaymentHandshakeCard(
         Column(
             modifier = Modifier
                 .padding(18.dp)
-                .heightIn(max = 520.dp)
+                .heightIn(max = 560.dp)
                 .verticalScroll(rememberScrollState())
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1553,6 +1663,42 @@ fun PaymentHandshakeCard(
                 Column {
                     Text("Trip Payment Settlement", style = MaterialTheme.typography.titleMedium, color = AnyRollerTextPrimary)
                     Text("Method: ${ride.paymentMethod.uppercase()}", style = MaterialTheme.typography.labelSmall, color = AnyRollerTextMuted)
+                }
+            }
+
+            if (!state.isNetworkConnected || !state.pendingOfflinePaymentLabel.isNullOrBlank()) {
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(AnyRollerOrange.copy(alpha = 0.16f))
+                        .border(1.dp, AnyRollerOrange.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                        .padding(12.dp)
+                        .testTag("offline_payment_queue_banner"),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WifiOff,
+                        contentDescription = "No network signal",
+                        tint = AnyRollerOrange,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "No Signal — Will Auto-Retry When Back Online",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AnyRollerOrange,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = state.pendingOfflinePaymentLabel
+                                ?: "Fare & waiting time are locked. Settlement will retry automatically once signal returns, or collect Cash / log Unpaid Fare below.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AnyRollerTextSecondary
+                        )
+                    }
                 }
             }
 
@@ -1590,6 +1736,38 @@ fun PaymentHandshakeCard(
                         ),
                         style = MaterialTheme.typography.labelSmall,
                         color = AnyRollerOrange
+                    )
+                }
+                if (ride.isPriority || ride.priorityFee > 0.0) {
+                    val fee = ride.priorityFee.takeIf { it > 0.0 } ?: state.platformConfig.priorityFee
+                    Text(
+                        text = "Includes ⚡ Priority Dispatch (+£%.2f)".format(fee),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AnyRollerBlue
+                    )
+                }
+                if (ride.isPetFriendly || ride.petFee > 0.0) {
+                    val fee = ride.petFee.takeIf { it > 0.0 } ?: state.platformConfig.petFee
+                    Text(
+                        text = "Includes 🐾 Pet Friendly (+£%.2f)".format(fee),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AnyRollerPurple
+                    )
+                }
+                val effAbandonFee = ride.abandonmentFee.takeIf { it > 0.0 }
+                    ?: if (ride.status.equals("rider_abandoned", ignoreCase = true)) state.platformConfig.abandonmentFee else 0.0
+                if (effAbandonFee > 0.0) {
+                    Text(
+                        text = "Includes Rider Abandonment Fee (+£%.2f)".format(effAbandonFee),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AnyRollerOrange
+                    )
+                }
+                if (summary.tipAmount > 0.0) {
+                    Text(
+                        text = "Includes Passenger Tip (+£%.2f • 100%% Yours)".format(summary.tipAmount),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AnyRollerGreen
                     )
                 }
             }
@@ -1649,9 +1827,11 @@ fun PaymentHandshakeCard(
                             Button(
                                 onClick = {
                                     viewModel.submitCashPayment(
-                                        cashCollected = cashInput.toDoubleOrNull() ?: 0.0,
+                                        cashCollected = state.lastReportedCashAmount ?: cashInput.toDoubleOrNull() ?: 0.0,
                                         forceComplete = true,
-                                        forceReason = forceReason.ifBlank { "Passenger did not respond within 45s" }
+                                        forceReason = forceReason.ifBlank {
+                                            state.unpaidFareDefaultReason.ifBlank { "Passenger did not respond within 45s" }
+                                        }
                                     )
                                 },
                                 enabled = !state.isBusy,
@@ -1664,6 +1844,16 @@ fun PaymentHandshakeCard(
                             ) {
                                 Text("FORCE COMPLETE TRIP", fontWeight = FontWeight.ExtraBold)
                             }
+                        }
+
+                        TextButton(
+                            onClick = { viewModel.cancelCashConfirmation() },
+                            enabled = !state.isBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cancel_cash_confirm_button")
+                        ) {
+                            Text("Back / Cancel Cash Confirmation", color = AnyRollerTextSecondary)
                         }
                     }
                 } else {
@@ -1698,8 +1888,33 @@ fun PaymentHandshakeCard(
                     ) {
                         Text("CONFIRM CASH RECEIVED", fontWeight = FontWeight.ExtraBold)
                     }
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(
+                        onClick = { showUnableToPayDialog = true },
+                        enabled = !state.isBusy,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("unable_to_pay_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = "Log unpaid fare",
+                            tint = AnyRollerRed,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Unable to Pay / Log Unpaid Fare (£0)",
+                            color = AnyRollerRed,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             } else {
+                // CRITICAL FIX: If a QR fallback URL is already open (e.g. 3DS/SCA card failure), NEVER re-fire auto_card!
+                val isQrFallbackOrQr = !state.paymentQrUrl.isNullOrBlank() || !ride.hasCardOnFile
+
                 if (!state.paymentQrUrl.isNullOrBlank()) {
                     val qrBitmap = remember(state.paymentQrUrl) {
                         QrCodeGenerator.generateQrBitmap(state.paymentQrUrl, 420)
@@ -1728,28 +1943,57 @@ fun PaymentHandshakeCard(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Auto-finishes as soon as payment confirms",
+                                text = "Auto-finishes as soon as Stripe confirms payment",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color(0xFF52525B)
                             )
                         }
                         Spacer(Modifier.height(10.dp))
                     }
-                    OutlinedButton(
-                        onClick = { ExternalIntentHelpers.openCustomTab(context, state.paymentQrUrl) },
-                        shape = RoundedCornerShape(14.dp),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, AnyRollerBlue),
-                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = AnyRollerBlue)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Open Payment Link / QR", color = AnyRollerBlue)
+                        OutlinedButton(
+                            onClick = { ExternalIntentHelpers.openCustomTab(context, state.paymentQrUrl) },
+                            shape = RoundedCornerShape(14.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, AnyRollerBlue),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("open_payment_link_button")
+                        ) {
+                            Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = AnyRollerBlue, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Open Link", color = AnyRollerBlue, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val greeting = ride.passengerName.trim().takeIf { it.isNotBlank() } ?: "there"
+                                ExternalIntentHelpers.shareText(
+                                    context = context,
+                                    subject = "AnyRoller Trip Payment (£%.2f)".format(summary.totalFarePaid),
+                                    text = "Hi $greeting, please complete your AnyRoller trip payment of £%.2f using this secure Stripe link:\n${state.paymentQrUrl}".format(summary.totalFarePaid)
+                                )
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, AnyRollerGreen),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("share_payment_link_button")
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = "Send payment link", tint = AnyRollerGreen, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Send Link", color = AnyRollerGreen, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                     Spacer(Modifier.height(10.dp))
                 }
+
                 Button(
                     onClick = {
-                        val action = if (ride.hasCardOnFile) "auto_card" else "qr_manual_close"
+                        val action = if (isQrFallbackOrQr) "qr_manual_close" else "auto_card"
                         viewModel.completeTripWithAction(action = action)
                     },
                     enabled = !state.isBusy,
@@ -1758,12 +2002,188 @@ fun PaymentHandshakeCard(
                     modifier = Modifier.fillMaxWidth().height(52.dp).testTag("finalize_card_payment_button")
                 ) {
                     Text(
-                        if (ride.hasCardOnFile) "CHARGE CARD & FINISH" else "MARK PAYMENT COMPLETE",
+                        if (isQrFallbackOrQr) "CHECK / CONFIRM PAYMENT" else "CHARGE CARD & FINISH",
                         fontWeight = FontWeight.ExtraBold
+                    )
+                }
+
+                if (state.paymentQrUrl.isNullOrBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.generateQrPaymentFallback() },
+                        enabled = !state.isBusy,
+                        shape = RoundedCornerShape(14.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, AnyRollerBlue),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("generate_qr_fallback_button")
+                    ) {
+                        Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = AnyRollerBlue, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Generate Stripe QR Code", color = AnyRollerBlue, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Sync,
+                            contentDescription = null,
+                            tint = if (state.isAutoVerifyingStripe) AnyRollerGreen else AnyRollerTextMuted,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (state.isAutoVerifyingStripe) {
+                                "Checking Stripe payment status..."
+                            } else {
+                                "Auto-checking Stripe every 10s — closes automatically once paid"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (state.isAutoVerifyingStripe) AnyRollerGreen else AnyRollerTextMuted
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { viewModel.switchActivePaymentToCash() },
+                    enabled = !state.isBusy,
+                    shape = RoundedCornerShape(14.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, AnyRollerOrange),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("switch_to_cash_button")
+                ) {
+                    Icon(Icons.Rounded.Payments, contentDescription = null, tint = AnyRollerOrange, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Switch to Cash", color = AnyRollerOrange, fontWeight = FontWeight.Bold)
+                }
+
+                Spacer(Modifier.height(4.dp))
+                TextButton(
+                    onClick = { showUnableToPayDialog = true },
+                    enabled = !state.isBusy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("unable_to_pay_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Warning,
+                        contentDescription = "Log unpaid fare",
+                        tint = AnyRollerRed,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Unable to Pay / Log Unpaid Fare (£0)",
+                        color = AnyRollerRed,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }
         }
+    }
+
+    if (showUnableToPayDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnableToPayDialog = false },
+            containerColor = AnyRollerBgSecondary,
+            titleContentColor = AnyRollerTextPrimary,
+            textContentColor = AnyRollerTextSecondary,
+            title = {
+                Text(
+                    text = "Log Unpaid Fare (£0.00)",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Use this if the passenger has no cash and card/Stripe payment cannot go through. This logs £0 collected and prompts the passenger to confirm the unpaid balance (45s), after which you can force-complete so you are not stuck.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AnyRollerTextSecondary
+                    )
+                    unpaidQuickReasons.forEach { reason ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (selectedUnpaidReason == reason) AnyRollerRed.copy(alpha = 0.14f)
+                                    else AnyRollerBgPrimary
+                                )
+                                .clickable { selectedUnpaidReason = reason }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = selectedUnpaidReason == reason,
+                                onClick = { selectedUnpaidReason = reason },
+                                colors = RadioButtonDefaults.colors(
+                                    selectedColor = AnyRollerRed,
+                                    unselectedColor = AnyRollerTextMuted
+                                )
+                            )
+                            Text(
+                                text = reason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AnyRollerTextPrimary
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = customUnpaidNote,
+                        onValueChange = { customUnpaidNote = it },
+                        label = { Text("Optional Note") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AnyRollerRed,
+                            unfocusedBorderColor = AnyRollerBorder,
+                            focusedContainerColor = AnyRollerBgInput,
+                            unfocusedContainerColor = AnyRollerBgInput,
+                            focusedTextColor = AnyRollerTextPrimary,
+                            unfocusedTextColor = AnyRollerTextPrimary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("unable_to_pay_note_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val finalReason = if (customUnpaidNote.isNotBlank()) {
+                            "$selectedUnpaidReason — ${customUnpaidNote.trim()}"
+                        } else {
+                            selectedUnpaidReason
+                        }
+                        showUnableToPayDialog = false
+                        cashInput = "0.00"
+                        forceReason = finalReason
+                        viewModel.reportUnableToPay(finalReason)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AnyRollerRed, contentColor = Color.White),
+                    modifier = Modifier.testTag("confirm_unable_to_pay_button")
+                ) {
+                    Text("LOG £0 UNPAID FARE", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showUnableToPayDialog = false },
+                    modifier = Modifier.testTag("cancel_unable_to_pay_button")
+                ) {
+                    Text("Cancel", color = AnyRollerTextSecondary)
+                }
+            }
+        )
     }
 }
 
@@ -1774,10 +2194,15 @@ fun TripReviewOverlayCard(
     onSubmitRating: (Int, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val summary = remember(ride, state.activeCommissionRate) {
+    val summary = remember(ride, state.activeCommissionRate, state.platformConfig) {
         resolveRideFinancialSummary(
             ride,
-            FallbackFareConfig(state.activeCommissionRate, state.platformConfig.fixedTripFee)
+            FallbackFareConfig(
+                commissionRate = state.activeCommissionRate,
+                fixedTripFee = state.platformConfig.fixedTripFee,
+                maxTipGbp = state.platformConfig.maxTipGbp,
+                abandonmentFee = state.platformConfig.abandonmentFee
+            )
         )
     }
     var targetEarnings by remember { mutableStateOf(0f) }
@@ -1825,6 +2250,19 @@ fun TripReviewOverlayCard(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 BreakdownRow("Base Fare", "£%.2f".format(summary.baseFare))
+                if (ride.isPriority || ride.priorityFee > 0.0) {
+                    val pFee = ride.priorityFee.takeIf { it > 0.0 } ?: state.platformConfig.priorityFee
+                    BreakdownRow("⚡ Priority Dispatch", "+£%.2f".format(pFee), AnyRollerBlue)
+                }
+                if (ride.isPetFriendly || ride.petFee > 0.0) {
+                    val petFee = ride.petFee.takeIf { it > 0.0 } ?: state.platformConfig.petFee
+                    BreakdownRow("🐾 Pet Friendly", "+£%.2f".format(petFee), AnyRollerPurple)
+                }
+                val effAbandonFee = ride.abandonmentFee.takeIf { it > 0.0 }
+                    ?: if (ride.status.equals("rider_abandoned", ignoreCase = true)) state.platformConfig.abandonmentFee else 0.0
+                if (effAbandonFee > 0.0) {
+                    BreakdownRow("Abandonment Fee", "+£%.2f".format(effAbandonFee), AnyRollerOrange)
+                }
                 BreakdownRow("Platform Fee (%.1f%%)".format(summary.appliedCommissionPct), "-£%.2f".format(summary.platformFee))
                 if (summary.tipAmount > 0.0) {
                     BreakdownRow("Passenger Tip (100% Yours)", "+£%.2f".format(summary.tipAmount), AnyRollerGreen)
@@ -1871,6 +2309,8 @@ fun TripReviewOverlayCard(
             }
 
             Spacer(Modifier.height(8.dp))
+            val hasNextQueuedRide = state.queuedStackedRide != null ||
+                (state.activeRide != null && state.activeRide.id != ride.id)
             Button(
                 onClick = { onSubmitRating(selectedStars, comment) },
                 enabled = !state.isBusy,
@@ -1882,7 +2322,7 @@ fun TripReviewOverlayCard(
                     .testTag("done_back_to_map_button")
             ) {
                 Text(
-                    text = if (state.queuedStackedRide != null) {
+                    text = if (hasNextQueuedRide) {
                         "DONE — START NEXT QUEUED RIDE"
                     } else {
                         "DONE — BACK TO MAP"

@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.model.ChatMessage
 import com.example.data.model.DaySchedule
 import com.example.data.model.DemandZone
+import com.example.data.model.DocumentComplianceSummary
 import com.example.data.model.DriverExpense
 import com.example.data.model.DriverMetrics
 import com.example.data.model.DriverNotification
@@ -18,6 +19,8 @@ import com.example.data.model.InsurancePartner
 import com.example.data.model.RidePlatformConfig
 import com.example.data.model.RideRequest
 import com.example.data.model.RoadHazard
+import com.example.data.model.evaluateDocumentCompliance
+import com.example.data.model.normalizeLegacyVehicleCategory
 import com.example.data.model.resolveRideFinancialSummary
 import com.example.data.network.AnalyticsPulseRequest
 import com.example.data.network.ApiClient
@@ -48,6 +51,7 @@ import com.example.data.repository.DirectionsRepository
 import com.example.data.repository.DriverFirestoreRepository
 import com.example.data.repository.DriverPreferencesStore
 import com.example.service.AnyRollerMessagingService
+import com.example.service.DocumentExpiryReminderScheduler
 import com.example.service.DriverAudioFeedback
 import com.example.service.DriverLocationService
 import com.example.service.DriverLocationSnapshot
@@ -67,6 +71,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -81,6 +86,12 @@ enum class DriverTab {
     EARNINGS,
     MESSAGES,
     MY_JOBS
+}
+
+enum class VoiceAlertSection {
+    RIDE_AND_TRIP_ALERTS,
+    CHAT_READ_ALOUD,
+    NAVIGATION_VOICE
 }
 
 enum class DriverOverlayRoute {
@@ -201,7 +212,14 @@ data class DriverTerminalUiState(
     val shiftEarnings: Double = 0.0,
     val shiftPaidMiles: Double = 0.0,
     val shiftDeadheadMiles: Double = 0.0,
-    val fatigueReminderActive: Boolean = false
+    val fatigueReminderActive: Boolean = false,
+    val showDocumentReminderBanner: Boolean = false,
+    val showGoOnlineDocumentWarning: Boolean = false,
+    val pendingOfflinePaymentLabel: String? = null,
+    val isAutoVerifyingStripe: Boolean = false,
+    val unpaidFareDefaultReason: String = "",
+    val lastReportedCashAmount: Double? = null,
+    val paymentConfirmedBanner: PaymentConfirmedBanner? = null
 ) {
     val shiftHourlyRate: Double
         get() = if (shiftOnlineSeconds >= 60L) {
@@ -225,24 +243,39 @@ data class DriverTerminalUiState(
     val pendingFeesAmount: Double
         get() = maxOf(profile.pendingPlatformFees, feeStatus.pendingPlatformFees)
 
+    val isStripeFullyVerified: Boolean
+        get() {
+            val hasAccount = stripeAccountStatus.connected || !profile.stripeAccountId.isNullOrBlank()
+            if (!hasAccount) return false
+            val profileChargesOk = profile.chargesEnabled != false
+            val profilePayoutsOk = profile.payoutsEnabled != false
+            val apiStatusOk = !stripeAccountStatus.connected ||
+                (stripeAccountStatus.chargesEnabled && stripeAccountStatus.payoutsEnabled)
+            return profileChargesOk && profilePayoutsOk && apiStatusOk
+        }
+
     val needsStripeSetup: Boolean
-        get() = !stripeAccountStatus.connected && profile.stripeAccountId.isNullOrBlank()
+        get() = !isStripeFullyVerified
+
+    val documentCompliance: DocumentComplianceSummary
+        get() = profile.evaluateDocumentCompliance()
 
     val hasDocumentActionRequired: Boolean
-        get() {
-            val requiredTypes = setOf("dvla_license", "phv_license", "insurance", "mot", "logbook")
-            val byType = profile.verificationDocs.associateBy { it.type }
-            val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.UK)
-            val soonThresholdMs = System.currentTimeMillis() + 28L * 24L * 3600L * 1000L
-            return requiredTypes.any { key ->
-                val doc = byType[key] ?: return@any true
-                if (doc.status.lowercase() !in setOf("approved", "verified", "pending")) return@any true
-                val exp = doc.expiryDate?.takeIf { it.isNotBlank() }?.let {
-                    runCatching { dateFmt.parse(it)?.time }.getOrNull()
-                }
-                exp != null && exp <= soonThresholdMs
-            }
-        }
+        get() = documentCompliance.hasActionRequired
+
+    val effectiveVoiceRideAlertsEnabled: Boolean
+        get() = !profile.muteHeadsUpVolume && cockpitSettings.voiceRideAlertsEnabled
+
+    val effectiveVoiceChatReadAloudEnabled: Boolean
+        get() = !profile.muteHeadsUpVolume && cockpitSettings.voiceChatReadAloudEnabled
+
+    val effectiveVoiceNavigationEnabled: Boolean
+        get() = !profile.muteHeadsUpVolume && cockpitSettings.voiceNavigationEnabled
+
+    val anyVoiceAlertEnabled: Boolean
+        get() = effectiveVoiceRideAlertsEnabled ||
+            effectiveVoiceChatReadAloudEnabled ||
+            effectiveVoiceNavigationEnabled
 
     val unreadBroadcast: DriverNotification?
         get() = notifications.firstOrNull { !it.read && it.type.lowercase() in setOf("broadcast", "alert", "system") }
@@ -263,7 +296,12 @@ data class DriverTerminalUiState(
                 .sumOf {
                     resolveRideFinancialSummary(
                         it,
-                        FallbackFareConfig(activeCommissionRate, platformConfig.fixedTripFee)
+                        FallbackFareConfig(
+                            commissionRate = activeCommissionRate,
+                            fixedTripFee = platformConfig.fixedTripFee,
+                            maxTipGbp = platformConfig.maxTipGbp,
+                            abandonmentFee = platformConfig.abandonmentFee
+                        )
                     ).driverEarnings
                 }
             return maxOf(sum, metrics.earningsToday)
@@ -277,7 +315,12 @@ data class DriverTerminalUiState(
                 .sumOf {
                     resolveRideFinancialSummary(
                         it,
-                        FallbackFareConfig(activeCommissionRate, platformConfig.fixedTripFee)
+                        FallbackFareConfig(
+                            commissionRate = activeCommissionRate,
+                            fixedTripFee = platformConfig.fixedTripFee,
+                            maxTipGbp = platformConfig.maxTipGbp,
+                            abandonmentFee = platformConfig.abandonmentFee
+                        )
                     ).driverEarnings
                 }
         }
@@ -290,7 +333,12 @@ data class DriverTerminalUiState(
                 .sumOf {
                     resolveRideFinancialSummary(
                         it,
-                        FallbackFareConfig(activeCommissionRate, platformConfig.fixedTripFee)
+                        FallbackFareConfig(
+                            commissionRate = activeCommissionRate,
+                            fixedTripFee = platformConfig.fixedTripFee,
+                            maxTipGbp = platformConfig.maxTipGbp,
+                            abandonmentFee = platformConfig.abandonmentFee
+                        )
                     ).driverEarnings
                 }
         }
@@ -303,11 +351,44 @@ data class DriverTerminalUiState(
                 .sumOf {
                     resolveRideFinancialSummary(
                         it,
-                        FallbackFareConfig(activeCommissionRate, platformConfig.fixedTripFee)
+                        FallbackFareConfig(
+                            commissionRate = activeCommissionRate,
+                            fixedTripFee = platformConfig.fixedTripFee,
+                            maxTipGbp = platformConfig.maxTipGbp,
+                            abandonmentFee = platformConfig.abandonmentFee
+                        )
                     ).driverEarnings
                 }
         }
 }
+
+data class PaymentConfirmedBanner(
+    val id: Long = System.currentTimeMillis(),
+    val rideId: String,
+    val totalFareGbp: Double,
+    val driverEarningsGbp: Double,
+    val tipAmountGbp: Double = 0.0,
+    val isStripeDeposit: Boolean = true,
+    val isUnpaidBalance: Boolean = false,
+    val passengerName: String = ""
+)
+
+private enum class PendingOfflinePaymentType {
+    AUTO_CARD,
+    CREATE_AND_SYNC_QR,
+    QR_MANUAL_CLOSE,
+    VERIFY_QR,
+    CASH_SUBMIT
+}
+
+private data class PendingOfflinePayment(
+    val rideId: String,
+    val type: PendingOfflinePaymentType,
+    val earlyReason: String? = null,
+    val cashCollected: Double? = null,
+    val forceComplete: Boolean = false,
+    val forceReason: String? = null
+)
 
 class DriverTerminalViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -369,6 +450,18 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
     private var lastDeadheadLat: Double? = null
     private var lastDeadheadLng: Double? = null
     private var fatigueReminderTriggeredForShift: Boolean = false
+    // Master Handover Spec monotonic sync & payment tracking
+    private var lastSeenJourneyRevision: Int = 0
+    private var lastSeenTipAmount: Double = 0.0
+    private var rideUpdateBannerDismissJob: Job? = null
+    private var activeCheckoutSessionId: String? = null
+    private var qrPaymentPollJob: Job? = null
+    private var qrPaymentPollRideId: String? = null
+    private var pendingOfflinePayment: PendingOfflinePayment? = null
+    private var localCashOverrideRideId: String? = null
+    private var latestDriverRides: List<RideRequest> = emptyList()
+    private var latestPendingOffers: List<RideRequest> = emptyList()
+    private var paymentConfirmedBannerJob: Job? = null
 
     init {
         startOneSecondTicker()
@@ -376,6 +469,9 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
         viewModelScope.launch {
             networkMonitor.observeIsOnline().collect { online ->
                 _uiState.update { it.copy(isNetworkConnected = online) }
+                if (online && pendingOfflinePayment != null) {
+                    retryPendingOfflinePaymentIfEligible()
+                }
             }
         }
         viewModelScope.launch {
@@ -415,10 +511,38 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             )
         }
 
+        var docBannerEvaluatedInSession = false
+        docBannerDismissedInSession = false
+
         bindingJobs += viewModelScope.launch {
             repository.observeDriverProfile(uid).collect { profile ->
                 if (profile != null) {
-                    _uiState.update { it.copy(profile = profile) }
+                    val compliance = profile.evaluateDocumentCompliance()
+                    var shouldShowBanner = _uiState.value.showDocumentReminderBanner
+                    if (!compliance.hasActionRequired) {
+                        shouldShowBanner = false
+                    } else if (docBannerDismissedInSession) {
+                        shouldShowBanner = false
+                    } else if (!docBannerEvaluatedInSession) {
+                        docBannerEvaluatedInSession = true
+                        val lastShownMs = prefsStore.docBannerDismissedAtMsFlow.first()
+                        val now = System.currentTimeMillis()
+                        val canShowNow = lastShownMs <= 0L || (now - lastShownMs) >= 24L * 3600L * 1000L
+                        if (canShowNow) {
+                            shouldShowBanner = true
+                            prefsStore.markDocBannerDismissed(now)
+                        } else {
+                            shouldShowBanner = false
+                        }
+                    }
+                    _uiState.update {
+                        it.copy(
+                            profile = profile,
+                            showDocumentReminderBanner = shouldShowBanner
+                        )
+                    }
+                    DocumentExpiryReminderScheduler.syncExpiryReminders(context, profile)
+                    DocumentExpiryReminderScheduler.maybePostDailyComplianceNotification(context, prefsStore, profile)
                 }
             }
         }
@@ -497,6 +621,8 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             ) { driverRides, pendingOffers ->
                 driverRides to pendingOffers
             }.collect { (driverRides, pendingOffers) ->
+                latestDriverRides = driverRides
+                latestPendingOffers = pendingOffers
                 reconcileRidesAndOffers(uid, driverRides, pendingOffers)
             }
         }
@@ -514,6 +640,15 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
         passengerLocationJob?.cancel()
         activePassengerLocId = null
         presenceJob?.cancel()
+        qrPaymentPollJob?.cancel()
+        qrPaymentPollJob = null
+        qrPaymentPollRideId = null
+        pendingOfflinePayment = null
+        localCashOverrideRideId = null
+        latestDriverRides = emptyList()
+        latestPendingOffers = emptyList()
+        paymentConfirmedBannerJob?.cancel()
+        paymentConfirmedBannerJob = null
         boundUid = null
     }
 
@@ -533,7 +668,7 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                         ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 90, 70, 90))
                         audioFeedback.speakHeadsUp(
                             "Speed alert: $speedMph miles per hour.",
-                            prev.profile.muteHeadsUpVolume
+                            !prev.effectiveVoiceRideAlertsEnabled
                         )
                     }
                 }
@@ -572,25 +707,40 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                     is UrgentPushEvent.RideOffer -> {
                         val offer = event.offer
                         val stNow = _uiState.value
-                        if (offer.rideId !in declinedOfferIds && stNow.isOnline && !stNow.isOnBreak) {
-                            val synthetic = RideRequest(
-                                id = offer.rideId,
-                                status = "pending",
-                                pickupAddress = offer.pickupAddress,
-                                pickupLat = offer.pickupLat,
-                                pickupLng = offer.pickupLng,
-                                dropoffAddress = offer.dropoffAddress,
-                                dropoffLat = offer.dropoffLat,
-                                dropoffLng = offer.dropoffLng,
-                                fareEstimate = offer.fareEstimate,
-                                surgeMultiplier = offer.surgeMultiplier,
-                                vehicleCategory = offer.vehicleCategory,
-                                distanceMiles = offer.distanceMiles,
-                                offeredAtMs = offer.offeredAtMs,
-                                expiresAtMs = offer.expiresAtMs
-                            )
+                        val synthetic = RideRequest(
+                            id = offer.rideId,
+                            status = "pending",
+                            passengerRating = offer.passengerRating,
+                            pickupAddress = offer.pickupAddress,
+                            pickupLat = offer.pickupLat,
+                            pickupLng = offer.pickupLng,
+                            dropoffAddress = offer.dropoffAddress,
+                            dropoffLat = offer.dropoffLat,
+                            dropoffLng = offer.dropoffLng,
+                            fareEstimate = offer.fareEstimate,
+                            surgeMultiplier = offer.surgeMultiplier,
+                            priorityFee = offer.priorityFee,
+                            isPriority = offer.isPriority || offer.priorityFee > 0.0,
+                            isPetFriendly = offer.isPetFriendly || offer.petFee > 0.0,
+                            petFee = offer.petFee,
+                            vehicleCategory = normalizeLegacyVehicleCategory(offer.vehicleCategory),
+                            paymentMethod = offer.paymentMethod,
+                            hasCardOnFile = offer.hasCardOnFile,
+                            distanceMiles = offer.distanceMiles,
+                            stopCount = offer.stopCount,
+                            dispatchMode = offer.dispatchMode,
+                            offeredAtMs = offer.offeredAtMs,
+                            expiresAtMs = offer.expiresAtMs
+                        )
+                        val isStackedTarget = stNow.activeRide != null
+                        if (isOfferEligibleForDriver(synthetic, stNow, isStacked = isStackedTarget)) {
                             _uiState.update { state ->
-                                if (state.activeRide != null && state.profile.stackingEnabled && !state.profile.lastJob) {
+                                if (state.activeRide != null &&
+                                    state.queuedStackedRide == null &&
+                                    state.rideState == TerminalRideState.IN_PROGRESS &&
+                                    state.profile.stackingEnabled &&
+                                    !state.profile.lastJob
+                                ) {
                                     state.copy(stackedRideOffer = synthetic)
                                 } else if (state.activeRide == null) {
                                     state.copy(
@@ -599,6 +749,68 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                                     )
                                 } else state
                             }
+                        }
+                    }
+                    is UrgentPushEvent.JourneyUpdated -> {
+                        val stNow = _uiState.value
+                        val active = stNow.activeRide
+                        if (active != null && active.id == event.rideId &&
+                            (event.journeyRevision > lastSeenJourneyRevision || event.journeyRevision == 0)
+                        ) {
+                            if (event.journeyRevision > lastSeenJourneyRevision) {
+                                lastSeenJourneyRevision = event.journeyRevision
+                            }
+                            val eventDelta = event.fareDeltaGbp ?: 0.0
+                            val deltaStr = when {
+                                eventDelta > 0.009 -> " (+£%.2f)".format(eventDelta)
+                                eventDelta < -0.009 -> " (-£%.2f)".format(kotlin.math.abs(eventDelta))
+                                else -> ""
+                            }
+                            val effectiveFare = event.fareEstimate?.takeIf { it > 0.0 } ?: active.fareEstimate
+                            val summaryText = event.editSummary?.takeIf { it.isNotBlank() } ?: "Route & fare updated"
+                            val bannerText = "Journey updated: $summaryText$deltaStr • New fare £%.2f".format(effectiveFare)
+                            audioFeedback.playRideUpdatedAlert(stNow.profile.muteRideOfferAlerts)
+                            ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 180, 100, 180))
+                            audioFeedback.speakHeadsUp(
+                                "Journey updated by passenger. $summaryText",
+                                !stNow.effectiveVoiceRideAlertsEnabled
+                            )
+                            val updatedRide = active.copy(
+                                journeyRevision = maxOf(active.journeyRevision, event.journeyRevision),
+                                fareEstimate = effectiveFare,
+                                fareDeltaGbp = event.fareDeltaGbp,
+                                lastPassengerEditSummary = summaryText
+                            )
+                            _uiState.update {
+                                it.copy(
+                                    activeRide = updatedRide,
+                                    lastRideUpdateNotice = bannerText,
+                                    toastMessage = bannerText
+                                )
+                            }
+                            scheduleRideUpdateBannerDismiss(bannerText)
+                            refreshActiveRouteIfNeeded(updatedRide, stNow.rideState, forceRefresh = true)
+                        }
+                    }
+                    is UrgentPushEvent.TipAdded -> {
+                        val stNow = _uiState.value
+                        val active = stNow.activeRide
+                        val cap = minOf(50.0, stNow.platformConfig.maxTipGbp.coerceAtLeast(1.0))
+                        val clampedTip = event.tipAmount.coerceIn(0.0, cap)
+                        if (active != null && active.id == event.rideId && clampedTip > lastSeenTipAmount + 0.009) {
+                            lastSeenTipAmount = clampedTip
+                            val tipMsg = "Passenger added a £%.2f tip!".format(clampedTip)
+                            audioFeedback.playRideUpdatedAlert(stNow.profile.muteRideOfferAlerts)
+                            ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 120, 80, 120))
+                            audioFeedback.speakHeadsUp(tipMsg, !stNow.effectiveVoiceRideAlertsEnabled)
+                            _uiState.update {
+                                it.copy(
+                                    activeRide = active.copy(tipAmount = maxOf(active.tipAmount, clampedTip)),
+                                    lastRideUpdateNotice = tipMsg,
+                                    toastMessage = tipMsg
+                                )
+                            }
+                            scheduleRideUpdateBannerDismiss(tipMsg)
                         }
                     }
                     is UrgentPushEvent.RideCancelled -> {
@@ -662,6 +874,124 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    private fun parseScheduledTimeMs(raw: String?): Long? {
+        val text = raw?.trim().orEmpty()
+        if (text.isBlank()) return null
+        text.toLongOrNull()?.let { num ->
+            return if (num > 1_000_000_000_000L) num else num * 1000L
+        }
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm",
+            "yyyy-MM-dd HH:mm"
+        )
+        for (pat in patterns) {
+            runCatching {
+                val fmt = SimpleDateFormat(pat, Locale.UK)
+                if (pat.endsWith("'Z'")) fmt.timeZone = java.util.TimeZone.getTimeZone("UTC")
+                fmt.parse(text)?.time
+            }.getOrNull()?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Exact parity with web `DriverTerminal.tsx` Matching Terminal Eligibility Guardrail.
+     * Enforced across Firestore pending stream, FCM ride_offer push, and Auto-Accept.
+     */
+    private fun isOfferEligibleForDriver(
+        offer: RideRequest,
+        state: DriverTerminalUiState,
+        isStacked: Boolean
+    ): Boolean {
+        if (!state.isOnline || state.isOnBreak || state.profile.lastJob) return false
+        val uid = state.uid
+        if (uid.isNotBlank() && offer.passengerId.isNotBlank() && offer.passengerId == uid) return false
+        if (offer.id in declinedOfferIds) return false
+        if (uid.isNotBlank() && uid in offer.declinedBy) return false
+
+        val status = offer.status.lowercase()
+        val nowMs = System.currentTimeMillis()
+        when (status) {
+            "offered" -> {
+                if (uid.isNotBlank() && offer.assignedDriverId != uid) return false
+                if (offer.expiresAtMs in 1..nowMs) return false
+            }
+            "pending", "searching" -> {
+                if (!offer.assignedDriverId.isNullOrBlank() && offer.assignedDriverId != uid) return false
+            }
+            else -> return false
+        }
+
+        // Pet-friendly gate
+        if (offer.isPetFriendly && !state.localPetFriendly) return false
+
+        // Vehicle tier gate (canonical normalized IDs)
+        val reqTier = offer.vehicleCategory.trim()
+        if (reqTier.isNotBlank() && !reqTier.equals("any", ignoreCase = true)) {
+            val normalizedReq = normalizeLegacyVehicleCategory(reqTier)
+            val driverTiers = state.localVehicleCategories.map { normalizeLegacyVehicleCategory(it) }.toSet()
+            if (normalizedReq !in driverTiers) return false
+        }
+
+        // Scheduled ride gate (>25 minutes in future)
+        val schedMs = parseScheduledTimeMs(offer.scheduledTime)
+        if (schedMs != null && schedMs > nowMs + 25L * 60_000L) return false
+
+        // Distance gate (stacked vs normal)
+        val hasOfferPickup = offer.pickupLat != 0.0 || offer.pickupLng != 0.0
+        val hasOfferDropoff = offer.dropoffLat != 0.0 || offer.dropoffLng != 0.0
+        if (hasOfferPickup) {
+            if (isStacked) {
+                val active = state.activeRide
+                if (active != null && (active.dropoffLat != 0.0 || active.dropoffLng != 0.0)) {
+                    val distMi = distanceMeters(active.dropoffLat, active.dropoffLng, offer.pickupLat, offer.pickupLng) / 1609.344
+                    if (distMi > 3.5) return false
+                }
+            } else if (state.driverLocation.hasRealFix) {
+                val isBroadcast = offer.dispatchMode.equals("broadcast_fallback", ignoreCase = true)
+                val maxRadiusMi = if (isBroadcast) 20.0 else maxOf(15.0, state.platformConfig.dispatchRadiusMiles)
+                val distMi = distanceMeters(state.driverLocation.lat, state.driverLocation.lng, offer.pickupLat, offer.pickupLng) / 1609.344
+                if (distMi > maxRadiusMi) return false
+            }
+        }
+
+        // Working Zone & Destination Mode gates
+        val homeLat = state.profile.homeLat
+        val homeLng = state.profile.homeLng
+        if (homeLat != null && homeLng != null && (homeLat != 0.0 || homeLng != 0.0)) {
+            if (state.profile.zoneEnabled) {
+                val maxZoneMi = state.profile.zoneMaxDistance.coerceAtLeast(1.0)
+                if (hasOfferPickup) {
+                    val pickupHomeMi = distanceMeters(homeLat, homeLng, offer.pickupLat, offer.pickupLng) / 1609.344
+                    if (pickupHomeMi > maxZoneMi) return false
+                }
+                if (hasOfferDropoff) {
+                    val dropoffHomeMi = distanceMeters(homeLat, homeLng, offer.dropoffLat, offer.dropoffLng) / 1609.344
+                    if (dropoffHomeMi > maxZoneMi) return false
+                }
+            }
+            if (state.profile.destinationModeActive && hasOfferPickup && hasOfferDropoff) {
+                val pickupHomeM = distanceMeters(homeLat, homeLng, offer.pickupLat, offer.pickupLng)
+                val dropoffHomeM = distanceMeters(homeLat, homeLng, offer.dropoffLat, offer.dropoffLng)
+                if (dropoffHomeM > pickupHomeM) return false
+            }
+        }
+
+        return true
+    }
+
+    private fun scheduleRideUpdateBannerDismiss(notice: String) {
+        rideUpdateBannerDismissJob?.cancel()
+        rideUpdateBannerDismissJob = viewModelScope.launch {
+            delay(14_000L)
+            _uiState.update { st ->
+                if (st.lastRideUpdateNotice == notice) st.copy(lastRideUpdateNotice = null) else st
+            }
+        }
+    }
+
     private fun distanceMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Float {
         if ((lat1 == 0.0 && lng1 == 0.0) || (lat2 == 0.0 && lng2 == 0.0)) return Float.MAX_VALUE
         val out = FloatArray(1)
@@ -713,17 +1043,29 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             val moved = distanceMeters(loc.lat, loc.lng, stopWaitOriginLat!!, stopWaitOriginLng!!)
             if (moved > 200f && moved < Float.MAX_VALUE) {
                 val added = state.currentStopWaitSeconds
+                val newTotalWait = state.accumulatedPaidWaitSeconds + added
                 stopWaitStartMs = null
                 stopWaitOriginLat = null
                 stopWaitOriginLng = null
                 _uiState.update {
                     it.copy(
                         isWaitingAtStop = false,
-                        accumulatedPaidWaitSeconds = it.accumulatedPaidWaitSeconds + added,
+                        accumulatedPaidWaitSeconds = newTotalWait,
                         currentStopWaitSeconds = 0,
                         abandonmentWarningSent = false,
                         toastMessage = "Trip Auto-Resumed — Stop wait timer paused to protect passenger fare."
                     )
+                }
+                viewModelScope.launch(Dispatchers.IO) {
+                    ApiClient.safeCall {
+                        ApiClient.service.transitionRide(
+                            RideTransitionRequest(
+                                rideId = ride.id,
+                                action = "sync_wait",
+                                paidWaitSeconds = newTotalWait
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -949,7 +1291,7 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             else -> ride.dropoffLat to ride.dropoffLng
         }
 
-        val voiceEnabled = !state.profile.muteHeadsUpVolume && state.isAutoNavHeadUp
+        val voiceEnabled = state.effectiveVoiceNavigationEnabled && state.isAutoNavHeadUp
 
         // Leg arrival announcement (<=100m to pickup / stop / destination)
         if (targetLat != 0.0 || targetLng != 0.0) {
@@ -1141,7 +1483,7 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                     val hrs = _uiState.value.cockpitSettings.fatigueReminderHours
                     audioFeedback.speakHeadsUp(
                         "You have been driving for $hrs hours. Consider taking a short coffee break.",
-                        _uiState.value.profile.muteHeadsUpVolume
+                        !_uiState.value.effectiveVoiceRideAlertsEnabled
                     )
                 }
             }
@@ -1150,9 +1492,13 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
 
     private fun handleOfferTimedOut(offerId: String) {
         val state = _uiState.value
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsStore.addDeclinedOfferId(offerId)
-            if (state.uid.isNotBlank()) {
+            // Instant <1s Wave 2/3 rollover on backend (instead of waiting for 60s janitor sweep)
+            val declineRes = ApiClient.safeCall {
+                ApiClient.service.declineRide(RideDeclineRequest(rideId = offerId))
+            }
+            if (declineRes is ApiResult.Error && state.uid.isNotBlank()) {
                 repository.recordDriverDeclineStatus(state.uid)
             }
         }
@@ -1215,12 +1561,24 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             .filter { it.status.lowercase() in activeStatuses }
             .sortedWith(compareBy<RideRequest> { activeStatusPriority(it.status) }.thenBy { it.createdAtMs })
 
-        val currentActive = sortedActiveRides.firstOrNull()
-        val queuedStacked = sortedActiveRides.drop(1).firstOrNull { it.status.lowercase() == "accepted" }
+        val currentState = _uiState.value
+        val isReviewingFinishedRide = currentState.rideState == TerminalRideState.REVIEW && currentState.reviewRide != null
+
+        val rawActive = sortedActiveRides.firstOrNull()
+        val currentActive: RideRequest?
+        val queuedStacked: RideRequest?
+        if (isReviewingFinishedRide) {
+            // Keep any accepted next stacked ride parked in `queuedStacked` until the driver taps Done on Review
+            currentActive = null
+            queuedStacked = sortedActiveRides.firstOrNull { it.id != currentState.reviewRide?.id }
+        } else {
+            currentActive = rawActive?.let { active ->
+                if (active.id == localCashOverrideRideId) active.copy(paymentMethod = "cash") else active
+            }
+            queuedStacked = sortedActiveRides.drop(1).firstOrNull { it.status.lowercase() == "accepted" }
+        }
         val completed = driverRides.filter { it.status.lowercase() in completedStatuses }
         val scheduled = driverRides.filter { !it.scheduledTime.isNullOrBlank() && it.status.lowercase() !in completedStatuses }
-
-        val currentState = _uiState.value
 
         // Detect passenger cancellation OR Stripe QR webhook completion OR cash_confirmed on previously active ride!
         val prevRideId = lastActiveRideId
@@ -1266,24 +1624,34 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                     currentState.rideState == TerminalRideState.COMPLETED_PAYMENT
                 ) {
                     // Stripe QR webhook finalized payment on passenger's device -> seamlessly jump to Review!
+                    val nextQueuedRide = sortedActiveRides.firstOrNull { it.id != updatedPrev.id } ?: currentState.queuedStackedRide
+                    val shouldGoOffline = currentState.profile.lastJob && nextQueuedRide == null
                     lastActiveRideId = null
                     lastTrackedActiveRide = null
                     resetPerRideTransientState()
-                    if (currentState.profile.lastJob) {
+                    if (shouldGoOffline) {
                         DriverLocationService.stop(context)
-                        viewModelScope.launch(Dispatchers.IO) { repository.markDriverOfflineInFirestore(uid) }
+                        viewModelScope.launch(Dispatchers.IO) {
+                            prefsStore.setOnlineFlag(false)
+                            repository.markDriverOfflineInFirestore(uid)
+                        }
+                    } else if (nextQueuedRide == null && uid.isNotBlank()) {
+                        viewModelScope.launch(Dispatchers.IO) { repository.markDriverIdleStatus(uid) }
                     }
                     _uiState.update {
                         it.copy(
                             activeRide = null,
+                            queuedStackedRide = nextQueuedRide,
                             reviewRide = updatedPrev,
                             paymentQrUrl = null,
                             isAwaitingCashConfirm = false,
+                            cashConfirmSecondsLeft = 0,
                             rideState = TerminalRideState.REVIEW,
-                            isOnline = if (currentState.profile.lastJob) false else it.isOnline,
+                            isOnline = if (shouldGoOffline) false else it.isOnline,
                             toastMessage = "Payment confirmed! Trip finalized."
                         )
                     }
+                    showPaymentConfirmedBanner(updatedPrev)
                     refreshFinancials()
                     return
                 }
@@ -1307,7 +1675,7 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
         }
         lastQueuedStackedRideId = queuedStacked?.id
 
-        // Detect mid-trip passenger modifications (extra stops, new destination, fare/tip change)
+        // Detect mid-trip passenger modifications via monotonic journeyRevision (NEVER loop on isModifiedByPassenger!)
         var midTripNotice: String? = stackedCancelNotice ?: currentState.lastRideUpdateNotice
         var midTripRouteChanged = false
         if (currentActive != null && lastTrackedActiveRide != null && lastTrackedActiveRide!!.id == currentActive.id) {
@@ -1320,49 +1688,70 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                 prev.pickupLat != currentActive.pickupLat ||
                 prev.pickupLng != currentActive.pickupLng
             val fareChanged = kotlin.math.abs(prev.fareEstimate - currentActive.fareEstimate) >= 0.05
-            val tipChanged = currentActive.tipAmount > prev.tipAmount + 0.01
-            midTripRouteChanged = stopsChanged || dropoffChanged || pickupChanged
+            val revIncreased = currentActive.journeyRevision > lastSeenJourneyRevision
+            val legacyUnversionedEdit = currentActive.journeyRevision == 0 &&
+                (stopsChanged || dropoffChanged || pickupChanged || fareChanged)
+            midTripRouteChanged = revIncreased || stopsChanged || dropoffChanged || pickupChanged
 
-            if (stopsChanged || dropoffChanged || pickupChanged || fareChanged || currentActive.isModifiedByPassenger) {
-                audioFeedback.playRideUpdatedAlert(currentState.profile.muteRideOfferAlerts)
-                ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 180, 100, 180))
-                audioFeedback.speakHeadsUp("Job details updated by passenger", currentState.profile.muteHeadsUpVolume)
-
-                val summaryParts = mutableListOf<String>()
-                if (stopsChanged) summaryParts += "${currentActive.stops.size} stop(s)"
-                if (dropoffChanged) summaryParts += "new dropoff"
-                if (fareChanged) summaryParts += "fare £%.2f".format(currentActive.fareEstimate)
+            if (revIncreased || legacyUnversionedEdit) {
+                if (currentActive.journeyRevision > lastSeenJourneyRevision) {
+                    lastSeenJourneyRevision = currentActive.journeyRevision
+                }
+                val summaryBody = currentActive.lastPassengerEditSummary?.takeIf { it.isNotBlank() } ?: run {
+                    val parts = mutableListOf<String>()
+                    if (pickupChanged) parts += "pickup updated"
+                    if (stopsChanged) parts += "${currentActive.stops.size} stop(s)"
+                    if (dropoffChanged) parts += "new dropoff"
+                    if (fareChanged) parts += "fare updated"
+                    if (parts.isNotEmpty()) parts.joinToString(" • ") else "Journey details updated"
+                }
+                val deltaVal = currentActive.fareDeltaGbp ?: 0.0
+                val deltaStr = when {
+                    deltaVal > 0.009 -> " (+£%.2f)".format(deltaVal)
+                    deltaVal < -0.009 -> " (-£%.2f)".format(kotlin.math.abs(deltaVal))
+                    else -> ""
+                }
                 val navSuffix = if (midTripRouteChanged && currentState.cockpitSettings.autoLaunchExternalNav) {
-                    "Updating navigation."
+                    " Updating nav."
                 } else {
-                    "Restart external nav if open."
+                    ""
                 }
-                val noticeText = if (summaryParts.isNotEmpty()) {
-                    "Passenger updated trip: ${summaryParts.joinToString(" • ")}. $navSuffix"
-                } else {
-                    "Passenger updated journey details. Check updated route & fare."
-                }
-                midTripNotice = noticeText
-
-                // Sync updated destination dropoffLat/Lng to live_tracking so passenger & dispatch have fresh dropoff coords
-                if (dropoffChanged) {
-                    viewModelScope.launch(Dispatchers.IO) {
-                        repository.syncActiveRideDropoff(uid, currentActive.dropoffLat, currentActive.dropoffLng)
-                    }
-                }
+                var noticeText = "Journey updated: $summaryBody$deltaStr • Fare £%.2f.$navSuffix".format(currentActive.fareEstimate)
 
                 // If dropoff shifted >1 mile and driver has a queued stacked ride, warn driver
                 if (dropoffChanged && queuedStacked != null) {
                     val shiftMeters = distanceMeters(prev.dropoffLat, prev.dropoffLng, currentActive.dropoffLat, currentActive.dropoffLng)
                     if (shiftMeters > 1609f && shiftMeters < Float.MAX_VALUE) {
-                        midTripNotice = "$noticeText Next queued ride may be delayed."
+                        noticeText = "$noticeText Next queued ride may be delayed."
                     }
                 }
-            } else if (tipChanged) {
-                midTripNotice = "Passenger added a £%.2f tip!".format(currentActive.tipAmount)
+                midTripNotice = noticeText
+                scheduleRideUpdateBannerDismiss(noticeText)
+                audioFeedback.playRideUpdatedAlert(currentState.profile.muteRideOfferAlerts)
+                ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 180, 100, 180))
+                audioFeedback.speakHeadsUp(
+                    "Journey updated by passenger. $summaryBody",
+                    !currentState.effectiveVoiceRideAlertsEnabled
+                )
+            }
+
+            // Monotonic tip detection (strictly <= £50.00 cap)
+            val effectiveTipCap = minOf(50.0, currentState.platformConfig.maxTipGbp.coerceAtLeast(1.0))
+            val clampedTip = currentActive.tipAmount.coerceIn(0.0, effectiveTipCap)
+            if (clampedTip > lastSeenTipAmount + 0.009) {
+                lastSeenTipAmount = clampedTip
+                val tipNotice = "Passenger added a £%.2f tip!".format(clampedTip)
+                midTripNotice = tipNotice
+                scheduleRideUpdateBannerDismiss(tipNotice)
+                audioFeedback.playRideUpdatedAlert(currentState.profile.muteRideOfferAlerts)
+                ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 120, 80, 120))
+                audioFeedback.speakHeadsUp(tipNotice, !currentState.effectiveVoiceRideAlertsEnabled)
             }
         } else if (currentActive?.id != lastTrackedActiveRide?.id) {
-            midTripNotice = null
+            lastSeenJourneyRevision = currentActive?.journeyRevision ?: 0
+            lastSeenTipAmount = currentActive?.tipAmount ?: 0.0
+            rideUpdateBannerDismissJob?.cancel()
+            midTripNotice = stackedCancelNotice
         }
 
         lastTrackedActiveRide = currentActive
@@ -1388,12 +1777,12 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                             val senderLabel = stateNow.activeRide?.passengerName
                                 ?.takeIf { it.isNotBlank() }
                                 ?: currentActive.passengerName
-                            // Read incoming passenger message aloud hands-free (respects Mute Voice setting)
+                            // Read incoming passenger message aloud hands-free (respects Chat Voice Read-Aloud toggle)
                             audioFeedback.speakChatMessage(
                                 senderName = senderLabel,
                                 text = latestRemote.text,
                                 hasImage = !latestRemote.imageUrl.isNullOrBlank(),
-                                muteHeadsUp = stateNow.profile.muteHeadsUpVolume
+                                muteHeadsUp = !stateNow.effectiveVoiceChatReadAloudEnabled
                             )
                             if (!stateNow.showChatSheet) {
                                 audioFeedback.playChatMessageChime(stateNow.profile.muteRideOfferAlerts)
@@ -1453,28 +1842,38 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
         }
 
         val latestState = _uiState.value
-        val validPending = if (latestState.isOnBreak) {
+        val offerSortComparator = compareBy<RideRequest>(
+            { if (it.status.equals("offered", ignoreCase = true)) 0 else 1 },
+            { if (it.isPriority || it.priorityFee > 0.0) 0 else 1 },
+            { offer ->
+                if (latestState.driverLocation.hasRealFix && (offer.pickupLat != 0.0 || offer.pickupLng != 0.0)) {
+                    distanceMeters(latestState.driverLocation.lat, latestState.driverLocation.lng, offer.pickupLat, offer.pickupLng)
+                } else Float.MAX_VALUE
+            }
+        )
+
+        val validPending = if (latestState.isOnBreak || !latestState.isOnline) {
             null
         } else {
             pendingOffers
-                .filter { offer ->
-                    offer.id !in declinedOfferIds &&
-                        when (offer.status.lowercase()) {
-                            "offered" -> offer.assignedDriverId == uid
-                            else -> offer.assignedDriverId.isNullOrBlank() || offer.assignedDriverId == uid
-                        }
-                }
-                // Prefer directed server-dispatched `offered` rides first
-                .sortedBy { if (it.status.equals("offered", ignoreCase = true)) 0 else 1 }
+                .filter { offer -> isOfferEligibleForDriver(offer, latestState, isStacked = false) }
+                .sortedWith(offerSortComparator)
                 .firstOrNull()
         }
+
+        // Keep driver on the Payment Settlement screen during cash/offline/failed-card drop-offs
+        // even while Firestore still temporarily reports the ride status as `in_progress`.
+        val keepLocalPaymentScreen = latestState.rideState == TerminalRideState.COMPLETED_PAYMENT &&
+            currentActive != null &&
+            currentActive.id == latestState.activeRide?.id &&
+            currentActive.status.lowercase() == "in_progress"
 
         val derivedRideState = when {
             latestState.rideState == TerminalRideState.REVIEW && latestState.reviewRide != null ->
                 TerminalRideState.REVIEW
             currentActive != null -> when (currentActive.status.lowercase()) {
                 "arrived", "waiting" -> TerminalRideState.WAITING
-                "in_progress" -> TerminalRideState.IN_PROGRESS
+                "in_progress" -> if (keepLocalPaymentScreen) TerminalRideState.COMPLETED_PAYMENT else TerminalRideState.IN_PROGRESS
                 "awaiting_payment", "payment_pending", "awaiting_cash_confirm", "cash_confirmed" -> TerminalRideState.COMPLETED_PAYMENT
                 else -> TerminalRideState.EN_ROUTE_PICKUP
             }
@@ -1486,7 +1885,8 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             DriverLocationService.updateOnRide(
                 context = context,
                 driverName = latestState.profile.fullName,
-                isOnRide = currentActive != null
+                isOnRide = currentActive != null,
+                isOnBreak = latestState.isOnBreak
             )
         }
 
@@ -1497,10 +1897,17 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             latestState.isOnline &&
             !latestState.isOnBreak &&
             latestState.profile.stackingEnabled &&
-            !latestState.profile.lastJob &&
-            validPending != null &&
-            validPending.id != currentActive.id
-        ) validPending else null
+            !latestState.profile.lastJob
+        ) {
+            val stateWithActive = latestState.copy(activeRide = currentActive)
+            pendingOffers
+                .filter { offer ->
+                    offer.id != currentActive.id &&
+                        isOfferEligibleForDriver(offer, stateWithActive, isStacked = true)
+                }
+                .sortedWith(offerSortComparator)
+                .firstOrNull()
+        } else null
 
         val timeoutMs = (latestState.platformConfig.dispatchTimeoutSeconds.coerceIn(5, 60)) * 1000L
         val nowMs = System.currentTimeMillis()
@@ -1533,7 +1940,7 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             } else {
                 "New ride offer for £%.2f".format(newlyArrivedOffer.fareEstimate)
             }
-            audioFeedback.speakHeadsUp(spokenOffer, latestState.profile.muteHeadsUpVolume)
+            audioFeedback.speakHeadsUp(spokenOffer, !latestState.effectiveVoiceRideAlertsEnabled)
             // Guarantee a high-priority heads-up notification banner when Google Maps/Waze is on-screen (even in PiP)
             if (!UrgentPushEventBus.isFullScreenVisible.value) {
                 val remMs = (newlyArrivedOffer.expiresAtMs - System.currentTimeMillis()).coerceIn(5_000L, 60_000L)
@@ -1571,7 +1978,12 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
         val shiftCompleted = completed.filter { maxOf(it.completedAtMs, it.createdAtMs) >= shiftFloorMs }
-        val fallbackCfg = FallbackFareConfig(latestState.activeCommissionRate, latestState.platformConfig.fixedTripFee)
+        val fallbackCfg = FallbackFareConfig(
+            commissionRate = latestState.activeCommissionRate,
+            fixedTripFee = latestState.platformConfig.fixedTripFee,
+            maxTipGbp = latestState.platformConfig.maxTipGbp,
+            abandonmentFee = latestState.platformConfig.abandonmentFee
+        )
         val computedShiftEarnings = shiftCompleted.sumOf {
             resolveRideFinancialSummary(it, fallbackCfg).driverEarnings
         }
@@ -1637,13 +2049,28 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             )
         }
 
-        // Auto-Accept Mode evaluation (OFF by default, gated by min fare & max pickup deadhead miles)
+        val resolvedQrUrl = currentActive?.paymentUrl ?: _uiState.value.paymentQrUrl
+        if (derivedRideState == TerminalRideState.COMPLETED_PAYMENT &&
+            currentActive != null &&
+            !currentActive.paymentMethod.equals("cash", ignoreCase = true) &&
+            !resolvedQrUrl.isNullOrBlank()
+        ) {
+            startQrPaymentAutoPolling(currentActive.id)
+        } else if (derivedRideState != TerminalRideState.COMPLETED_PAYMENT) {
+            stopQrPaymentAutoPolling()
+            if (pendingOfflinePayment != null && pendingOfflinePayment?.rideId != currentActive?.id) {
+                clearPendingOfflinePayment()
+            }
+        }
+
+        // Auto-Accept Mode evaluation (OFF by default, gated by Matching Terminal Eligibility + optional guardrails)
         val cockpit = latestState.cockpitSettings
         if (cockpit.autoAcceptEnabled &&
             !latestState.isOnBreak &&
             !latestState.isBusy &&
             nextIncoming != null &&
-            nextIncoming.id != lastAutoAcceptedOfferId
+            nextIncoming.id != lastAutoAcceptedOfferId &&
+            isOfferEligibleForDriver(nextIncoming, latestState, isStacked = false)
         ) {
             val intel = OfferIntelligenceHelper.analyze(
                 offer = nextIncoming,
@@ -1655,17 +2082,21 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             )
             val meetsFare = nextIncoming.fareEstimate >= cockpit.autoAcceptMinFare
             val meetsPickup = !latestState.driverLocation.hasRealFix || intel.pickupDeadheadMiles <= cockpit.autoAcceptMaxPickupMiles
-            if (meetsFare && meetsPickup) {
+            val meetsHourly = cockpit.autoAcceptMinGbpPerHour <= 0.0 || intel.estimatedGbpPerHour >= cockpit.autoAcceptMinGbpPerHour
+            val hasMultiStops = nextIncoming.stops.isNotEmpty() || nextIncoming.stopCount > 0
+            val meetsStops = cockpit.autoAcceptAllowMultiStop || !hasMultiStops
+            val meetsTowardHome = !cockpit.autoAcceptOnlyTowardHome || intel.isHeadingTowardHome
+            if (meetsFare && meetsPickup && meetsHourly && meetsStops && meetsTowardHome) {
                 lastAutoAcceptedOfferId = nextIncoming.id
                 audioFeedback.speakHeadsUp(
                     "Auto-accepting ride for £%.2f".format(nextIncoming.fareEstimate),
-                    latestState.profile.muteHeadsUpVolume
+                    !latestState.effectiveVoiceRideAlertsEnabled
                 )
                 acceptOffer(isStacked = false)
             }
         }
 
-        refreshActiveRouteIfNeeded(currentActive, derivedRideState)
+        refreshActiveRouteIfNeeded(currentActive, derivedRideState, forceRefresh = midTripRouteChanged)
     }
 
     private fun scheduleIncomingChatPopupDismiss(messageId: String) {
@@ -1688,6 +2119,15 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
         hasReachedCurrentStopKey = null
         dismissedStartTripReminderRideId = null
         incomingChatPopupJob?.cancel()
+        rideUpdateBannerDismissJob?.cancel()
+        lastSeenJourneyRevision = 0
+        lastSeenTipAmount = 0.0
+        activeCheckoutSessionId = null
+        qrPaymentPollJob?.cancel()
+        qrPaymentPollJob = null
+        qrPaymentPollRideId = null
+        pendingOfflinePayment = null
+        localCashOverrideRideId = null
         lastSpokenStepIndex = -1
         spokenStepThresholds.clear()
         hasAnnouncedLegArrivalKey = null
@@ -1707,12 +2147,20 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                 currentStepDistanceMeters = null,
                 isAutoNavPaused = false,
                 autoNavPausedAtMs = null,
-                isActiveCardCollapsed = true
+                isActiveCardCollapsed = true,
+                pendingOfflinePaymentLabel = null,
+                isAutoVerifyingStripe = false,
+                unpaidFareDefaultReason = "",
+                lastReportedCashAmount = null
             )
         }
     }
 
-    private fun refreshActiveRouteIfNeeded(ride: RideRequest?, state: TerminalRideState) {
+    private fun refreshActiveRouteIfNeeded(
+        ride: RideRequest?,
+        state: TerminalRideState,
+        forceRefresh: Boolean = false
+    ) {
         // COST-SAVING FIX: Never call Directions API while parked in WAITING state at pickup!
         if (state == TerminalRideState.WAITING) {
             return
@@ -1755,11 +2203,11 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             Triple(ride.pickupLat, ride.pickupLng, emptyList())
         }
 
-        // Key IN_PROGRESS by full stops signature + dropoff (NOT currentStopIndex) so advancing stops reuses the 1-call multi-leg route
+        // Key IN_PROGRESS by journeyRevision + full stops signature + dropoff so passenger edits immediately invalidate cache
         val stopsSig = if (state == TerminalRideState.IN_PROGRESS) {
             ride.stops.joinToString("|") { "${it.lat},${it.lng}" }
         } else ""
-        val legKey = "${ride.id}:${state.name}:$destLat:$destLng:$stopsSig"
+        val legKey = "${ride.id}:${state.name}:rev${ride.journeyRevision}:$destLat:$destLng:$stopsSig"
 
         val loc = _uiState.value.driverLocation
         val movedMeters = FloatArray(1)
@@ -1769,7 +2217,7 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             movedMeters[0] = 999f
         }
 
-        if (legKey != lastRouteLegKey) {
+        if (forceRefresh || legKey != lastRouteLegKey) {
             lastRouteLegKey = legKey
             routeRecalcCount = 0
             consecutiveOffRouteFixes = 0
@@ -1830,7 +2278,7 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                 currentUi.isAutoNavHeadUp &&
                 (state == TerminalRideState.EN_ROUTE_PICKUP || state == TerminalRideState.IN_PROGRESS)
             ) {
-                audioFeedback.speakHeadsUp(initialSpeech, currentUi.profile.muteHeadsUpVolume)
+                audioFeedback.speakHeadsUp(initialSpeech, !currentUi.effectiveVoiceNavigationEnabled)
             }
         }
     }
@@ -2003,6 +2451,12 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             )
         }
         ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 60))
+        DriverLocationService.updateOnRide(
+            context = context,
+            driverName = state.profile.fullName,
+            isOnRide = false,
+            isOnBreak = true
+        )
         viewModelScope.launch(Dispatchers.IO) {
             repository.setDriverBreakStatus(uid, onBreak = true)
         }
@@ -2026,10 +2480,18 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             )
         }
         ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 70, 50, 70))
+        if (state.isOnline) {
+            DriverLocationService.updateOnRide(
+                context = context,
+                driverName = state.profile.fullName,
+                isOnRide = state.activeRide != null,
+                isOnBreak = false
+            )
+        }
         if (isAuto) {
             audioFeedback.speakHeadsUp(
                 "Your break has ended. You are back online for ride requests.",
-                state.profile.muteHeadsUpVolume
+                !state.effectiveVoiceRideAlertsEnabled
             )
         }
         if (uid.isNotBlank()) {
@@ -2037,6 +2499,55 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                 repository.setDriverBreakStatus(uid, onBreak = false)
             }
         }
+    }
+
+    fun setVoiceSectionEnabled(section: VoiceAlertSection, enabled: Boolean) {
+        val currentState = _uiState.value
+        val wasMasterMuted = currentState.profile.muteHeadsUpVolume
+        if (!enabled) {
+            audioFeedback.stopSpeaking()
+        }
+        viewModelScope.launch {
+            val updated = prefsStore.updateCockpitSettings { current ->
+                // If all voice was previously master-muted and the driver enables one specific section,
+                // activate ONLY that section so the other two stay silent.
+                val base = if (wasMasterMuted && enabled) {
+                    current.copy(
+                        voiceRideAlertsEnabled = false,
+                        voiceChatReadAloudEnabled = false,
+                        voiceNavigationEnabled = false
+                    )
+                } else {
+                    current
+                }
+                when (section) {
+                    VoiceAlertSection.RIDE_AND_TRIP_ALERTS -> base.copy(voiceRideAlertsEnabled = enabled)
+                    VoiceAlertSection.CHAT_READ_ALOUD -> base.copy(voiceChatReadAloudEnabled = enabled)
+                    VoiceAlertSection.NAVIGATION_VOICE -> base.copy(voiceNavigationEnabled = enabled)
+                }
+            }
+            val anyVoiceOn = updated.voiceRideAlertsEnabled ||
+                updated.voiceChatReadAloudEnabled ||
+                updated.voiceNavigationEnabled
+            val desiredMasterMute = !anyVoiceOn
+            _uiState.update {
+                it.copy(
+                    cockpitSettings = updated,
+                    profile = it.profile.copy(muteHeadsUpVolume = desiredMasterMute)
+                )
+            }
+            if (currentState.profile.muteHeadsUpVolume != desiredMasterMute) {
+                val uid = _uiState.value.uid
+                if (uid.isNotBlank()) {
+                    repository.updateUserPreferences(uid, mapOf("muteHeadsUpVolume" to desiredMasterMute))
+                }
+            }
+        }
+    }
+
+    fun setAlertChimesEnabled(enabled: Boolean) {
+        val muteChimes = !enabled
+        updateUserPref("muteRideOfferAlerts", muteChimes)
     }
 
     fun dismissFatigueReminder() {
@@ -2052,7 +2563,22 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
 
     // --- Online / Offline Control ---
 
-    fun toggleOnline(hasLocationPermission: Boolean) {
+    private var docBannerDismissedInSession: Boolean = false
+
+    fun dismissDocumentReminderBanner() {
+        docBannerDismissedInSession = true
+        val now = System.currentTimeMillis()
+        _uiState.update { it.copy(showDocumentReminderBanner = false) }
+        viewModelScope.launch(Dispatchers.IO) {
+            prefsStore.markDocBannerDismissed(now)
+        }
+    }
+
+    fun dismissGoOnlineDocumentWarning() {
+        _uiState.update { it.copy(showGoOnlineDocumentWarning = false) }
+    }
+
+    fun toggleOnline(hasLocationPermission: Boolean, bypassDocumentWarning: Boolean = false) {
         val state = _uiState.value
         val uid = state.uid.ifBlank { return }
         if (!state.isOnline) {
@@ -2071,10 +2597,18 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                 }
                 return
             }
+            val compliance = state.documentCompliance
+            if (compliance.hasCriticalBlocker && !bypassDocumentWarning) {
+                _uiState.update { it.copy(showGoOnlineDocumentWarning = true) }
+                return
+            }
+            val onlineToast = compliance.soonestExpiringSoon?.let { soon ->
+                "You are now ONLINE — Reminder: ${soon.shortDescription()}."
+            } ?: "You are now ONLINE — waiting for jobs."
             consecutiveMissedOffers = 0
             breakEndsAtMs = null
             fatigueReminderTriggeredForShift = false
-            DriverLocationService.start(context, state.profile.fullName, state.activeRide != null)
+            DriverLocationService.start(context, state.profile.fullName, state.activeRide != null, isOnBreak = false)
             ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 80))
             _uiState.update {
                 it.copy(
@@ -2086,7 +2620,8 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                     shiftOnlineSeconds = 0L,
                     shiftDeadheadMiles = 0.0,
                     fatigueReminderActive = false,
-                    toastMessage = "You are now ONLINE — waiting for jobs."
+                    showGoOnlineDocumentWarning = false,
+                    toastMessage = onlineToast
                 )
             }
             viewModelScope.launch(Dispatchers.IO) {
@@ -2100,6 +2635,7 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                     speedMps = loc.speedMps,
                     isOnline = true,
                     isOnRide = state.activeRide != null,
+                    isOnBreak = false,
                     driverName = state.profile.fullName,
                     vehicleCategory = state.localVehicleCategories.firstOrNull() ?: "standard",
                     vehicleCategories = state.localVehicleCategories.toList(),
@@ -2155,7 +2691,7 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
         } else {
             "Your queued next ride was cancelled by the passenger. Continue your current trip."
         }
-        audioFeedback.speakHeadsUp(msg, st.profile.muteHeadsUpVolume)
+        audioFeedback.speakHeadsUp(msg, !st.effectiveVoiceRideAlertsEnabled)
         if (!UrgentPushEventBus.isFullScreenVisible.value) {
             AnyRollerMessagingService.showStackedCancelledNotification(context, rideId, msg)
         }
@@ -2186,16 +2722,13 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
         val offer = if (isStacked) state.stackedRideOffer else state.incomingOffer
         if (offer == null) return
         AnyRollerMessagingService.cancelOfferNotification(context, offer.id)
-        val uid = state.uid
         consecutiveMissedOffers = 0
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             when (val res = ApiClient.safeCall { ApiClient.service.acceptRide(RideAcceptRequest(offer.id)) }) {
                 is ApiResult.Success -> {
                     ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 70))
-                    if (isStacked && uid.isNotBlank()) {
-                        repository.syncActiveRideDropoff(uid, offer.dropoffLat, offer.dropoffLng)
-                    }
+                    // CRITICAL: Do NOT overwrite activeRideDropoffLat/Lng on stacked accept — Ride A is still in progress!
                     val autoNavEvent = if (isStacked) {
                         // Return driver seamlessly back to Google Maps / Waze for their current active trip
                         buildCurrentTripExternalNavEvent(_uiState.value)
@@ -2219,64 +2752,6 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                     }
                 }
                 is ApiResult.Error -> {
-                    // Fallback for server/passenger-dispatched `"offered"` rides where `assignedDriverId == uid`
-                    // causes `/api/rides/accept` to reject with 409 Conflict.
-                    val isDirectOfferToMe = res.isConflict &&
-                        uid.isNotBlank() &&
-                        offer.status.equals("offered", ignoreCase = true) &&
-                        offer.assignedDriverId == uid
-                    if (isDirectOfferToMe) {
-                        val txResult = repository.claimOfferedRideTransaction(
-                            rideId = offer.id,
-                            driverUid = uid,
-                            passengerId = offer.passengerId.takeIf { it.isNotBlank() },
-                            dropoffLat = offer.dropoffLat,
-                            dropoffLng = offer.dropoffLng,
-                            isStacked = isStacked
-                        )
-                        if (txResult.isSuccess) {
-                            ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 70))
-                            if (offer.passengerId.isNotBlank()) {
-                                ApiClient.safeCall {
-                                    ApiClient.service.sendChatPush(
-                                        ChatPushRequest(
-                                            rideId = offer.id,
-                                            recipientId = offer.passengerId,
-                                            title = if (isStacked) "Driver Assigned" else "Driver On The Way",
-                                            message = if (isStacked) {
-                                                "A driver has been assigned and will head to you after their current dropoff."
-                                            } else {
-                                                "${state.profile.fullName} has accepted your ride and is heading to pickup."
-                                            },
-                                            type = "ride_update"
-                                        )
-                                    )
-                                }
-                            }
-                            val autoNavEvent = if (isStacked) {
-                                buildCurrentTripExternalNavEvent(_uiState.value)
-                            } else if (_uiState.value.cockpitSettings.autoLaunchExternalNav &&
-                                (offer.pickupLat != 0.0 || offer.pickupLng != 0.0)
-                            ) {
-                                ExternalNavLaunchEvent(
-                                    id = System.currentTimeMillis(),
-                                    lat = offer.pickupLat,
-                                    lng = offer.pickupLng
-                                )
-                            } else null
-                            _uiState.update {
-                                it.copy(
-                                    isBusy = false,
-                                    incomingOffer = if (!isStacked) null else it.incomingOffer,
-                                    stackedRideOffer = if (isStacked) null else it.stackedRideOffer,
-                                    pendingExternalNav = autoNavEvent ?: it.pendingExternalNav,
-                                    toastMessage = if (isStacked) "Next ride queued! Finish current trip first." else "Ride accepted! Navigating to pickup."
-                                )
-                            }
-                            return@launch
-                        }
-                    }
-
                     _uiState.update {
                         it.copy(
                             isBusy = false,
@@ -2361,13 +2836,14 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                 }
             ) {
                 is ApiResult.Success -> {
-                    val currentProfile = _uiState.value.profile
+                    val currentStateAfter = _uiState.value
+                    val currentProfile = currentStateAfter.profile
                     waitingStartedAtMs = System.currentTimeMillis()
                     audioFeedback.playArrivalConfirmChime(currentProfile.muteRideOfferAlerts)
                     ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 120, 60, 120))
                     audioFeedback.speakHeadsUp(
                         if (isAuto) "Auto-marked arrived outside. Passenger notified." else "Marked arrived outside. Passenger notified.",
-                        currentProfile.muteHeadsUpVolume
+                        !currentStateAfter.effectiveVoiceRideAlertsEnabled
                     )
                     // Trigger fast 5-second critical offline WhatsApp fallback + audible push on rider arrival!
                     if (ride.passengerId.isNotBlank()) {
@@ -2478,20 +2954,35 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
 
     fun toggleWaitAtStop() {
         val state = _uiState.value
+        val ride = state.activeRide
         if (state.rideState != TerminalRideState.IN_PROGRESS) return
         if (state.isWaitingAtStop) {
             val added = state.currentStopWaitSeconds
+            val newTotalWait = state.accumulatedPaidWaitSeconds + added
             stopWaitStartMs = null
             stopWaitOriginLat = null
             stopWaitOriginLng = null
             _uiState.update {
                 it.copy(
                     isWaitingAtStop = false,
-                    accumulatedPaidWaitSeconds = it.accumulatedPaidWaitSeconds + added,
+                    accumulatedPaidWaitSeconds = newTotalWait,
                     currentStopWaitSeconds = 0,
                     abandonmentWarningSent = false,
                     toastMessage = "Stop wait paused."
                 )
+            }
+            if (ride != null) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    ApiClient.safeCall {
+                        ApiClient.service.transitionRide(
+                            RideTransitionRequest(
+                                rideId = ride.id,
+                                action = "sync_wait",
+                                paidWaitSeconds = newTotalWait
+                            )
+                        )
+                    }
+                }
             }
         } else {
             stopWaitStartMs = System.currentTimeMillis()
@@ -2574,6 +3065,9 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                             toastMessage = "Rider abandonment recorded. Settlement QR ready."
                         )
                     }
+                    if (!payUrl.isNullOrBlank()) {
+                        startQrPaymentAutoPolling(ride.id)
+                    }
                 }
                 is ApiResult.Error -> {
                     _uiState.update { it.copy(isBusy = false, toastMessage = completeRes.message) }
@@ -2643,7 +3137,7 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                         spokenStepThresholds.clear()
                         val nextLegSpeech = buildChainedStepInstruction(_uiState.value.activeRoute.steps, nextLegFirstStep)
                         if (nextLegSpeech.isNotBlank() && _uiState.value.isAutoNavHeadUp) {
-                            audioFeedback.speakHeadsUp(nextLegSpeech, _uiState.value.profile.muteHeadsUpVolume)
+                            audioFeedback.speakHeadsUp(nextLegSpeech, !_uiState.value.effectiveVoiceNavigationEnabled)
                         }
                     }
                     _uiState.update {
@@ -2692,6 +3186,120 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update { it.copy(showCompleteConfirmDialog = false) }
     }
 
+    private fun isTransientNetworkFailure(error: ApiResult.Error): Boolean {
+        return error.httpCode == 0 || !_uiState.value.isNetworkConnected
+    }
+
+    private fun queueOfflinePayment(
+        pending: PendingOfflinePayment,
+        label: String
+    ) {
+        pendingOfflinePayment = pending
+        _uiState.update {
+            it.copy(
+                isBusy = false,
+                rideState = TerminalRideState.COMPLETED_PAYMENT,
+                pendingOfflinePaymentLabel = label,
+                toastMessage = "No signal — settlement locked and will auto-retry when back online."
+            )
+        }
+    }
+
+    private fun clearPendingOfflinePayment() {
+        pendingOfflinePayment = null
+        if (_uiState.value.pendingOfflinePaymentLabel != null) {
+            _uiState.update { it.copy(pendingOfflinePaymentLabel = null) }
+        }
+    }
+
+    private fun retryPendingOfflinePaymentIfEligible() {
+        val pending = pendingOfflinePayment ?: return
+        val st = _uiState.value
+        if (!st.isNetworkConnected || st.isBusy) return
+        if (st.activeRide?.id != pending.rideId || st.rideState != TerminalRideState.COMPLETED_PAYMENT) {
+            clearPendingOfflinePayment()
+            return
+        }
+        // Clear before retrying so a server/business error doesn't loop, while a fresh IO error re-queues cleanly
+        clearPendingOfflinePayment()
+        _uiState.update { it.copy(toastMessage = "Signal restored — retrying trip payment settlement...") }
+        when (pending.type) {
+            PendingOfflinePaymentType.AUTO_CARD -> {
+                completeTripWithAction(action = "auto_card", earlyReason = pending.earlyReason)
+            }
+            PendingOfflinePaymentType.CREATE_AND_SYNC_QR -> {
+                generateQrPaymentFallback(earlyReason = pending.earlyReason)
+            }
+            PendingOfflinePaymentType.QR_MANUAL_CLOSE -> {
+                completeTripWithAction(action = "qr_manual_close", earlyReason = pending.earlyReason)
+            }
+            PendingOfflinePaymentType.VERIFY_QR -> {
+                verifyQrPayment()
+            }
+            PendingOfflinePaymentType.CASH_SUBMIT -> {
+                submitCashPayment(
+                    cashCollected = pending.cashCollected,
+                    forceComplete = pending.forceComplete,
+                    forceReason = pending.forceReason
+                )
+            }
+        }
+    }
+
+    private fun startQrPaymentAutoPolling(rideId: String) {
+        if (qrPaymentPollRideId == rideId && qrPaymentPollJob?.isActive == true) return
+        qrPaymentPollJob?.cancel()
+        qrPaymentPollRideId = rideId
+        qrPaymentPollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(10_000L)
+                val st = _uiState.value
+                val ride = st.activeRide
+                if (ride == null ||
+                    ride.id != rideId ||
+                    st.rideState != TerminalRideState.COMPLETED_PAYMENT ||
+                    ride.paymentMethod.equals("cash", ignoreCase = true) ||
+                    st.paymentQrUrl.isNullOrBlank()
+                ) {
+                    break
+                }
+                if (!st.isNetworkConnected || st.isBusy) {
+                    continue
+                }
+                _uiState.update { it.copy(isAutoVerifyingStripe = true) }
+                val res = ApiClient.safeCall { ApiClient.service.verifyRidePayment(rideId) }
+                _uiState.update { it.copy(isAutoVerifyingStripe = false) }
+                if (res is ApiResult.Success) {
+                    val latestRide = _uiState.value.activeRide
+                    if (latestRide != null &&
+                        latestRide.id == rideId &&
+                        _uiState.value.rideState == TerminalRideState.COMPLETED_PAYMENT &&
+                        (res.data.status.equals("completed", ignoreCase = true) ||
+                            res.data.paymentStatus.equals("paid", ignoreCase = true) ||
+                            res.data.verifiedByStripe)
+                    ) {
+                        val updated = applyCompleteResponse(latestRide, res.data)
+                        finishIntoReview(updated, "Payment verified by Stripe — trip completed!")
+                        break
+                    }
+                }
+            }
+            if (qrPaymentPollRideId == rideId) {
+                qrPaymentPollRideId = null
+            }
+            _uiState.update { it.copy(isAutoVerifyingStripe = false) }
+        }
+    }
+
+    private fun stopQrPaymentAutoPolling() {
+        qrPaymentPollJob?.cancel()
+        qrPaymentPollJob = null
+        qrPaymentPollRideId = null
+        if (_uiState.value.isAutoVerifyingStripe) {
+            _uiState.update { it.copy(isAutoVerifyingStripe = false) }
+        }
+    }
+
     fun confirmCompleteTrip(earlyReason: String? = null) {
         val state = _uiState.value
         val ride = state.activeRide ?: return
@@ -2717,6 +3325,54 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
             )
         }
 
+        // 1. Cash trips -> enter cash collection screen immediately (works offline too until submitted)
+        if (ride.paymentMethod.equals("cash", ignoreCase = true)) {
+            if (!cleanEarlyReason.isNullOrBlank() && state.isNetworkConnected) {
+                viewModelScope.launch {
+                    ApiClient.safeCall {
+                        ApiClient.service.transitionRide(
+                            RideTransitionRequest(
+                                rideId = ride.id,
+                                action = "early_completion_reason",
+                                earlyCompletionReason = cleanEarlyReason
+                            )
+                        )
+                    }
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    rideState = TerminalRideState.COMPLETED_PAYMENT
+                )
+            }
+            return
+        }
+
+        // Offline resilience: lock fare & wait time now and queue settlement for automatic retry on reconnect
+        if (!state.isNetworkConnected) {
+            if (ride.hasCardOnFile) {
+                queueOfflinePayment(
+                    pending = PendingOfflinePayment(
+                        rideId = ride.id,
+                        type = PendingOfflinePaymentType.AUTO_CARD,
+                        earlyReason = cleanEarlyReason
+                    ),
+                    label = "Waiting for mobile signal — will automatically charge passenger's card on reconnect."
+                )
+            } else {
+                queueOfflinePayment(
+                    pending = PendingOfflinePayment(
+                        rideId = ride.id,
+                        type = PendingOfflinePaymentType.CREATE_AND_SYNC_QR,
+                        earlyReason = cleanEarlyReason
+                    ),
+                    label = "Waiting for mobile signal — will automatically generate Stripe QR link on reconnect."
+                )
+            }
+            return
+        }
+
         viewModelScope.launch {
             if (!cleanEarlyReason.isNullOrBlank()) {
                 ApiClient.safeCall {
@@ -2730,18 +3386,7 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                 }
             }
 
-            // 1. Cash trips -> enter cash collection screen
-            if (ride.paymentMethod.equals("cash", ignoreCase = true)) {
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        rideState = TerminalRideState.COMPLETED_PAYMENT
-                    )
-                }
-                return@launch
-            }
-
-            // 2. Card on file -> auto-charge immediately and jump cleanly to Review!
+            // 2. Card on file -> attempt off-session auto-charge; handle 3DS / card fallback to QR cleanly!
             if (ride.hasCardOnFile) {
                 when (
                     val res = ApiClient.safeCall {
@@ -2756,34 +3401,94 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                     }
                 ) {
                     is ApiResult.Success -> {
-                        val finalizedRide = applyCompleteResponse(ride, res.data)
-                        finishIntoReview(finalizedRide, "Payment received — passenger's card charged automatically.")
+                        clearPendingOfflinePayment()
+                        val updatedRide = applyCompleteResponse(ride, res.data)
+                        if (res.data.fallbackToQr) {
+                            val qrUrl = res.data.paymentUrl ?: updatedRide.paymentUrl
+                            activeCheckoutSessionId = res.data.sessionId ?: activeCheckoutSessionId
+                            ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 150, 80, 150))
+                            _uiState.update {
+                                it.copy(
+                                    isBusy = false,
+                                    activeRide = updatedRide,
+                                    paymentQrUrl = qrUrl,
+                                    rideState = TerminalRideState.COMPLETED_PAYMENT,
+                                    toastMessage = res.data.fallbackMessage
+                                        ?: "Card needs confirmation — passenger can scan QR or pay in app."
+                                )
+                            }
+                            if (!qrUrl.isNullOrBlank()) {
+                                startQrPaymentAutoPolling(ride.id)
+                            }
+                        } else if (res.data.status.equals("completed", ignoreCase = true) || res.data.status.isNullOrBlank()) {
+                            finishIntoReview(updatedRide, "Payment received — passenger's card charged automatically.")
+                        } else {
+                            val qrUrl = res.data.paymentUrl ?: updatedRide.paymentUrl
+                            _uiState.update {
+                                it.copy(
+                                    isBusy = false,
+                                    activeRide = updatedRide,
+                                    paymentQrUrl = qrUrl,
+                                    rideState = TerminalRideState.COMPLETED_PAYMENT
+                                )
+                            }
+                            if (!qrUrl.isNullOrBlank()) {
+                                startQrPaymentAutoPolling(ride.id)
+                            }
+                        }
                     }
                     is ApiResult.Error -> {
-                        // Fall back to QR/manual settlement card on auto-charge failure
-                        _uiState.update {
-                            it.copy(
-                                isBusy = false,
-                                rideState = TerminalRideState.COMPLETED_PAYMENT,
-                                toastMessage = res.message
+                        if (isTransientNetworkFailure(res)) {
+                            queueOfflinePayment(
+                                pending = PendingOfflinePayment(
+                                    rideId = ride.id,
+                                    type = PendingOfflinePaymentType.AUTO_CARD,
+                                    earlyReason = cleanEarlyReason
+                                ),
+                                label = "Connection dropped — will automatically retry charging passenger's card when back online."
                             )
+                        } else {
+                            // Fall back to QR/manual settlement card on auto-charge failure
+                            _uiState.update {
+                                it.copy(
+                                    isBusy = false,
+                                    rideState = TerminalRideState.COMPLETED_PAYMENT,
+                                    toastMessage = res.message
+                                )
+                            }
                         }
                     }
                 }
                 return@launch
             }
 
-            // 3. Direct-to-Driver QR payment -> create Stripe link AND mark `qr_pending` so passenger sees live payment prompt
+            // 3. Direct-to-Driver QR payment -> create Stripe link AND mark `qr_pending` with checkoutSessionId
             val payRes = ApiClient.safeCall {
                 ApiClient.service.createTripPayment(
                     CreateTripPaymentRequest(
                         rideId = ride.id,
                         paidWaitSeconds = totalWait,
-                        tipAmount = ride.tipAmount
+                        tipAmount = ride.tipAmount.coerceIn(0.0, minOf(50.0, state.platformConfig.maxTipGbp))
                     )
                 )
             }
+            if (payRes is ApiResult.Error && isTransientNetworkFailure(payRes) && ride.paymentUrl.isNullOrBlank()) {
+                queueOfflinePayment(
+                    pending = PendingOfflinePayment(
+                        rideId = ride.id,
+                        type = PendingOfflinePaymentType.CREATE_AND_SYNC_QR,
+                        earlyReason = cleanEarlyReason
+                    ),
+                    label = "Connection dropped — will automatically generate Stripe QR link when back online."
+                )
+                return@launch
+            }
+
             val qrUrl = (payRes as? ApiResult.Success)?.data?.url ?: ride.paymentUrl
+            val sessionId = (payRes as? ApiResult.Success)?.data?.sessionId
+            if (!sessionId.isNullOrBlank()) {
+                activeCheckoutSessionId = sessionId
+            }
 
             val qrPendingRes = ApiClient.safeCall {
                 ApiClient.service.completeRide(
@@ -2792,10 +3497,24 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                         action = "qr_pending",
                         paidWaitSeconds = totalWait,
                         earlyCompletionReason = cleanEarlyReason,
-                        paymentUrl = qrUrl
+                        paymentUrl = qrUrl,
+                        checkoutSessionId = activeCheckoutSessionId
                     )
                 )
             }
+            if (qrPendingRes is ApiResult.Error && isTransientNetworkFailure(qrPendingRes) && qrUrl.isNullOrBlank()) {
+                queueOfflinePayment(
+                    pending = PendingOfflinePayment(
+                        rideId = ride.id,
+                        type = PendingOfflinePaymentType.CREATE_AND_SYNC_QR,
+                        earlyReason = cleanEarlyReason
+                    ),
+                    label = "Connection dropped — will automatically sync Stripe QR payment when back online."
+                )
+                return@launch
+            }
+
+            clearPendingOfflinePayment()
             val updatedRide = (qrPendingRes as? ApiResult.Success)?.let { applyCompleteResponse(ride, it.data) } ?: ride
             ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 150, 80, 150))
             _uiState.update {
@@ -2806,6 +3525,9 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                     rideState = TerminalRideState.COMPLETED_PAYMENT,
                     toastMessage = (payRes as? ApiResult.Error)?.message
                 )
+            }
+            if (!qrUrl.isNullOrBlank()) {
+                startQrPaymentAutoPolling(ride.id)
             }
         }
     }
@@ -2819,6 +3541,25 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
         val ride = state.activeRide ?: return
         val totalWait = state.totalPaidWaitSeconds
         val action = if (forceComplete) "cash_finalize" else "cash_report"
+        val cleanForceReason = forceReason?.trim()?.takeIf { it.isNotBlank() }
+
+        if (!forceComplete && cashCollected != null) {
+            _uiState.update { it.copy(lastReportedCashAmount = cashCollected) }
+        }
+
+        if (!state.isNetworkConnected) {
+            queueOfflinePayment(
+                pending = PendingOfflinePayment(
+                    rideId = ride.id,
+                    type = PendingOfflinePaymentType.CASH_SUBMIT,
+                    cashCollected = cashCollected,
+                    forceComplete = forceComplete,
+                    forceReason = cleanForceReason
+                ),
+                label = "Waiting for mobile signal — will automatically submit cash / unpaid balance report on reconnect."
+            )
+            return
+        }
 
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
@@ -2831,12 +3572,13 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                             paidWaitSeconds = totalWait,
                             cashCollected = cashCollected,
                             forceComplete = forceComplete,
-                            forceCompleteReason = forceReason?.trim()?.takeIf { it.isNotBlank() }
+                            forceCompleteReason = cleanForceReason
                         )
                     )
                 }
             ) {
                 is ApiResult.Success -> {
+                    clearPendingOfflinePayment()
                     if (res.data.awaitingCashConfirm) {
                         _uiState.update {
                             it.copy(
@@ -2852,7 +3594,252 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                     }
                 }
                 is ApiResult.Error -> {
-                    _uiState.update { it.copy(isBusy = false, toastMessage = res.message) }
+                    if (isTransientNetworkFailure(res)) {
+                        queueOfflinePayment(
+                            pending = PendingOfflinePayment(
+                                rideId = ride.id,
+                                type = PendingOfflinePaymentType.CASH_SUBMIT,
+                                cashCollected = cashCollected,
+                                forceComplete = forceComplete,
+                                forceReason = cleanForceReason
+                            ),
+                            label = "Connection dropped — will automatically submit cash / unpaid balance report when back online."
+                        )
+                    } else {
+                        _uiState.update { it.copy(isBusy = false, toastMessage = res.message) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun reportUnableToPay(reason: String) {
+        val ride = _uiState.value.activeRide ?: return
+        val cleanReason = reason.trim().ifBlank { "Passenger unable to pay at drop-off" }
+        stopQrPaymentAutoPolling()
+        clearPendingOfflinePayment()
+        localCashOverrideRideId = ride.id
+        _uiState.update {
+            it.copy(
+                activeRide = ride.copy(paymentMethod = "cash"),
+                paymentQrUrl = null,
+                unpaidFareDefaultReason = cleanReason,
+                lastReportedCashAmount = 0.0,
+                rideState = TerminalRideState.COMPLETED_PAYMENT
+            )
+        }
+        submitCashPayment(
+            cashCollected = 0.0,
+            forceComplete = false,
+            forceReason = cleanReason
+        )
+    }
+
+    fun cancelCashConfirmation() {
+        val ride = _uiState.value.activeRide ?: return
+        clearPendingOfflinePayment()
+        localCashOverrideRideId = null
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            when (
+                val res = ApiClient.safeCall {
+                    ApiClient.service.transitionRide(
+                        RideTransitionRequest(
+                            rideId = ride.id,
+                            action = "cancel_cash_confirm"
+                        )
+                    )
+                }
+            ) {
+                is ApiResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            isAwaitingCashConfirm = false,
+                            cashConfirmSecondsLeft = 0,
+                            lastReportedCashAmount = null,
+                            rideState = TerminalRideState.IN_PROGRESS,
+                            toastMessage = "Cash confirmation cancelled — returned to trip."
+                        )
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            isAwaitingCashConfirm = false,
+                            cashConfirmSecondsLeft = 0,
+                            lastReportedCashAmount = null,
+                            toastMessage = res.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun switchActivePaymentToCash() {
+        val ride = _uiState.value.activeRide ?: return
+        stopQrPaymentAutoPolling()
+        clearPendingOfflinePayment()
+        localCashOverrideRideId = ride.id
+        _uiState.update {
+            it.copy(
+                activeRide = ride.copy(paymentMethod = "cash"),
+                paymentQrUrl = null,
+                toastMessage = "Switched to Cash settlement — enter cash received below."
+            )
+        }
+    }
+
+    fun generateQrPaymentFallback(earlyReason: String? = null) {
+        val state = _uiState.value
+        val ride = state.activeRide ?: return
+        val totalWait = state.totalPaidWaitSeconds
+        if (!state.isNetworkConnected) {
+            queueOfflinePayment(
+                pending = PendingOfflinePayment(
+                    rideId = ride.id,
+                    type = PendingOfflinePaymentType.CREATE_AND_SYNC_QR,
+                    earlyReason = earlyReason
+                ),
+                label = "Waiting for mobile signal — will automatically generate Stripe QR link on reconnect."
+            )
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val payRes = ApiClient.safeCall {
+                ApiClient.service.createTripPayment(
+                    CreateTripPaymentRequest(
+                        rideId = ride.id,
+                        paidWaitSeconds = totalWait,
+                        tipAmount = ride.tipAmount.coerceIn(0.0, minOf(50.0, state.platformConfig.maxTipGbp))
+                    )
+                )
+            }
+            when (payRes) {
+                is ApiResult.Success -> {
+                    val qrUrl = payRes.data.url ?: ride.paymentUrl
+                    val sessionId = payRes.data.sessionId
+                    if (!sessionId.isNullOrBlank()) {
+                        activeCheckoutSessionId = sessionId
+                    }
+                    if (qrUrl.isNullOrBlank()) {
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                toastMessage = "Stripe did not return a checkout link. Try again or switch to Cash."
+                            )
+                        }
+                        return@launch
+                    }
+                    val qrPendingRes = ApiClient.safeCall {
+                        ApiClient.service.completeRide(
+                            RideCompleteRequest(
+                                rideId = ride.id,
+                                action = "qr_pending",
+                                paidWaitSeconds = totalWait,
+                                earlyCompletionReason = earlyReason,
+                                paymentUrl = qrUrl,
+                                checkoutSessionId = activeCheckoutSessionId
+                            )
+                        )
+                    }
+                    clearPendingOfflinePayment()
+                    val updatedRide = (qrPendingRes as? ApiResult.Success)
+                        ?.let { applyCompleteResponse(ride, it.data) }
+                        ?: ride.copy(paymentUrl = qrUrl)
+                    ExternalIntentHelpers.vibratePattern(context, longArrayOf(0, 120, 60, 120))
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            activeRide = updatedRide,
+                            paymentQrUrl = qrUrl,
+                            rideState = TerminalRideState.COMPLETED_PAYMENT,
+                            toastMessage = "Stripe QR payment link ready — passenger can scan or pay in app."
+                        )
+                    }
+                    startQrPaymentAutoPolling(ride.id)
+                }
+                is ApiResult.Error -> {
+                    if (isTransientNetworkFailure(payRes)) {
+                        queueOfflinePayment(
+                            pending = PendingOfflinePayment(
+                                rideId = ride.id,
+                                type = PendingOfflinePaymentType.CREATE_AND_SYNC_QR,
+                                earlyReason = earlyReason
+                            ),
+                            label = "Connection dropped — will automatically generate Stripe QR link when back online."
+                        )
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                toastMessage = payRes.message.ifBlank {
+                                    "Could not generate Stripe QR right now. Retry or switch to Cash."
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun verifyQrPayment() {
+        val state = _uiState.value
+        val ride = state.activeRide ?: return
+        if (!state.isNetworkConnected) {
+            queueOfflinePayment(
+                pending = PendingOfflinePayment(
+                    rideId = ride.id,
+                    type = PendingOfflinePaymentType.VERIFY_QR
+                ),
+                label = "Waiting for mobile signal — will automatically verify Stripe payment on reconnect."
+            )
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            when (val res = ApiClient.safeCall { ApiClient.service.verifyRidePayment(ride.id) }) {
+                is ApiResult.Success -> {
+                    clearPendingOfflinePayment()
+                    val updated = applyCompleteResponse(ride, res.data)
+                    if (res.data.status.equals("completed", ignoreCase = true) ||
+                        res.data.paymentStatus.equals("paid", ignoreCase = true) ||
+                        res.data.verifiedByStripe
+                    ) {
+                        finishIntoReview(updated, "Payment verified by Stripe — trip completed!")
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                activeRide = updated,
+                                toastMessage = "Stripe has not confirmed payment yet — ask passenger to finish checkout or switch to Cash."
+                            )
+                        }
+                    }
+                }
+                is ApiResult.Error -> {
+                    if (isTransientNetworkFailure(res)) {
+                        queueOfflinePayment(
+                            pending = PendingOfflinePayment(
+                                rideId = ride.id,
+                                type = PendingOfflinePaymentType.VERIFY_QR
+                            ),
+                            label = "Connection dropped — will automatically verify Stripe payment when back online."
+                        )
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                toastMessage = res.message.ifBlank {
+                                    "Stripe has not confirmed payment yet — ask passenger to finish checkout or switch to Cash."
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2866,6 +3853,28 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
         val state = _uiState.value
         val ride = state.activeRide ?: return
         val totalWait = state.totalPaidWaitSeconds
+        if (!state.isNetworkConnected) {
+            val pendingType = if (action == "qr_manual_close") {
+                PendingOfflinePaymentType.QR_MANUAL_CLOSE
+            } else {
+                PendingOfflinePaymentType.AUTO_CARD
+            }
+            val label = if (action == "qr_manual_close") {
+                "Waiting for mobile signal — will automatically check & confirm Stripe payment on reconnect."
+            } else {
+                "Waiting for mobile signal — will automatically charge passenger's card on reconnect."
+            }
+            queueOfflinePayment(
+                pending = PendingOfflinePayment(
+                    rideId = ride.id,
+                    type = pendingType,
+                    earlyReason = earlyReason,
+                    cashCollected = cashCollected
+                ),
+                label = label
+            )
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             when (
@@ -2877,54 +3886,152 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                             paidWaitSeconds = totalWait,
                             cashCollected = cashCollected,
                             earlyCompletionReason = earlyReason,
-                            paymentUrl = state.paymentQrUrl
+                            paymentUrl = state.paymentQrUrl,
+                            checkoutSessionId = activeCheckoutSessionId
                         )
                     )
                 }
             ) {
                 is ApiResult.Success -> {
-                    val finalized = applyCompleteResponse(ride, res.data)
-                    finishIntoReview(finalized, "Trip completed!")
+                    clearPendingOfflinePayment()
+                    val updated = applyCompleteResponse(ride, res.data)
+                    if (res.data.fallbackToQr) {
+                        val qrUrl = res.data.paymentUrl ?: updated.paymentUrl
+                        activeCheckoutSessionId = res.data.sessionId ?: activeCheckoutSessionId
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                activeRide = updated,
+                                paymentQrUrl = qrUrl,
+                                rideState = TerminalRideState.COMPLETED_PAYMENT,
+                                toastMessage = res.data.fallbackMessage
+                                    ?: "Card needs confirmation — passenger can scan QR or pay in app."
+                            )
+                        }
+                        if (!qrUrl.isNullOrBlank()) {
+                            startQrPaymentAutoPolling(ride.id)
+                        }
+                    } else {
+                        finishIntoReview(updated, "Trip completed!")
+                    }
                 }
                 is ApiResult.Error -> {
-                    _uiState.update { it.copy(isBusy = false, toastMessage = res.message) }
+                    if (isTransientNetworkFailure(res)) {
+                        val pendingType = if (action == "qr_manual_close") {
+                            PendingOfflinePaymentType.QR_MANUAL_CLOSE
+                        } else {
+                            PendingOfflinePaymentType.AUTO_CARD
+                        }
+                        val label = if (action == "qr_manual_close") {
+                            "Connection dropped — will automatically check & confirm Stripe payment when back online."
+                        } else {
+                            "Connection dropped — will automatically retry charging card when back online."
+                        }
+                        queueOfflinePayment(
+                            pending = PendingOfflinePayment(
+                                rideId = ride.id,
+                                type = pendingType,
+                                earlyReason = earlyReason,
+                                cashCollected = cashCollected
+                            ),
+                            label = label
+                        )
+                    } else {
+                        val msg = if (action == "qr_manual_close" && res.isConflict) {
+                            res.message.ifBlank {
+                                "Stripe has not confirmed payment yet — ask passenger to finish checkout or switch to Cash."
+                            }
+                        } else res.message
+                        _uiState.update { it.copy(isBusy = false, toastMessage = msg) }
+                    }
                 }
             }
         }
     }
 
     private fun applyCompleteResponse(ride: RideRequest, data: com.example.data.network.CompleteRideResponse): RideRequest {
+        val tipCap = minOf(50.0, _uiState.value.platformConfig.maxTipGbp.coerceAtLeast(1.0))
         return ride.copy(
             status = data.status ?: ride.status,
             finalFare = data.finalFare ?: ride.finalFare,
-            tipAmount = data.tipAmount ?: ride.tipAmount,
+            tipAmount = (data.tipAmount ?: ride.tipAmount).coerceIn(0.0, tipCap),
             totalFarePaid = data.totalFarePaid ?: ride.totalFarePaid,
             driverEarnings = data.driverEarnings ?: ride.driverEarnings,
             platformFee = data.platformFee ?: ride.platformFee,
+            paymentMethod = data.paymentMethod ?: ride.paymentMethod,
+            paymentUrl = data.paymentUrl ?: ride.paymentUrl,
             fareContractVersion = "v2_excl_tip"
         )
     }
 
+    fun dismissPaymentConfirmedBanner() {
+        paymentConfirmedBannerJob?.cancel()
+        paymentConfirmedBannerJob = null
+        _uiState.update { it.copy(paymentConfirmedBanner = null) }
+    }
+
+    private fun showPaymentConfirmedBanner(finalizedRide: RideRequest) {
+        val st = _uiState.value
+        val summary = resolveRideFinancialSummary(
+            finalizedRide,
+            FallbackFareConfig(
+                commissionRate = st.activeCommissionRate,
+                fixedTripFee = st.platformConfig.fixedTripFee,
+                maxTipGbp = st.platformConfig.maxTipGbp,
+                abandonmentFee = st.platformConfig.abandonmentFee
+            )
+        )
+        val isCash = finalizedRide.paymentMethod.equals("cash", ignoreCase = true)
+        val collected = finalizedRide.cashCollected ?: st.lastReportedCashAmount
+        val isUnpaid = isCash && collected != null && collected + 0.009 < summary.totalFarePaid
+        val banner = PaymentConfirmedBanner(
+            id = System.currentTimeMillis(),
+            rideId = finalizedRide.id,
+            totalFareGbp = summary.totalFarePaid,
+            driverEarningsGbp = summary.driverEarnings,
+            tipAmountGbp = summary.tipAmount,
+            isStripeDeposit = !isCash,
+            isUnpaidBalance = isUnpaid,
+            passengerName = finalizedRide.passengerName
+        )
+        paymentConfirmedBannerJob?.cancel()
+        _uiState.update { it.copy(paymentConfirmedBanner = banner) }
+        paymentConfirmedBannerJob = viewModelScope.launch {
+            delay(5_000L)
+            _uiState.update { current ->
+                if (current.paymentConfirmedBanner?.id == banner.id) {
+                    current.copy(paymentConfirmedBanner = null)
+                } else {
+                    current
+                }
+            }
+        }
+    }
+
     private fun finishIntoReview(finalizedRide: RideRequest, toast: String) {
         val state = _uiState.value
-        val shouldGoOffline = state.profile.lastJob && state.queuedStackedRide == null
+        val nextQueuedRide = state.queuedStackedRide ?: state.activeRide?.takeIf { it.id != finalizedRide.id }
+        val shouldGoOffline = state.profile.lastJob && nextQueuedRide == null
         if (shouldGoOffline) {
             DriverLocationService.stop(context)
             viewModelScope.launch(Dispatchers.IO) {
                 prefsStore.setOnlineFlag(false)
                 repository.markDriverOfflineInFirestore(state.uid)
             }
-        } else if (state.queuedStackedRide == null && state.uid.isNotBlank()) {
+        } else if (nextQueuedRide == null && state.uid.isNotBlank()) {
             viewModelScope.launch(Dispatchers.IO) {
                 repository.markDriverIdleStatus(state.uid)
             }
         }
+        showPaymentConfirmedBanner(finalizedRide)
         resetPerRideTransientState()
         lastActiveRideId = null
         lastTrackedActiveRide = null
         _uiState.update {
             it.copy(
                 isBusy = false,
+                activeRide = null,
+                queuedStackedRide = nextQueuedRide,
                 reviewRide = finalizedRide,
                 paymentQrUrl = null,
                 isAwaitingCashConfirm = false,
@@ -3031,6 +4138,19 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
                         "Thanks for rating your passenger!"
                     }
                 )
+            }
+            // Mark finished ride completed in our local snapshot and reconcile immediately so Ride B's
+            // chat, passenger GPS, and in-app navigation polyline start on the very first frame!
+            latestDriverRides = latestDriverRides.map { existing ->
+                if (existing.id == ride.id) existing.copy(status = "completed") else existing
+            }
+            if (nextQueued != null) {
+                lastActiveRideId = nextQueued.id
+                lastTrackedActiveRide = nextQueued
+                if (state.uid.isNotBlank()) {
+                    reconcileRidesAndOffers(state.uid, latestDriverRides, latestPendingOffers)
+                }
+                refreshActiveRouteIfNeeded(nextQueued, TerminalRideState.EN_ROUTE_PICKUP, forceRefresh = true)
             }
         }
     }
@@ -3501,11 +4621,12 @@ class DriverTerminalViewModel(application: Application) : AndroidViewModel(appli
      */
     fun toggleVehicleCategory(category: String) {
         val uid = _uiState.value.uid.ifBlank { return }
-        val current = _uiState.value.localVehicleCategories.toMutableSet()
-        if (category in current && current.size > 1) {
-            current.remove(category)
+        val normalized = normalizeLegacyVehicleCategory(category)
+        val current = _uiState.value.localVehicleCategories.map { normalizeLegacyVehicleCategory(it) }.toMutableSet()
+        if (normalized in current && current.size > 1) {
+            current.remove(normalized)
         } else {
-            current.add(category)
+            current.add(normalized)
         }
         viewModelScope.launch {
             prefsStore.setLocalVehicleCategories(current)

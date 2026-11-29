@@ -2,6 +2,7 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
@@ -15,6 +16,7 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.data.model.CURRENT_TERMS_VERSION
 import com.example.data.model.DriverProfile
+import com.example.data.model.GlobalPlatformStatus
 import com.example.data.network.AcceptTermsRequest
 import com.example.data.network.ApiClient
 import com.example.data.network.ApiResult
@@ -24,6 +26,7 @@ import com.example.data.network.UnregisterTokenRequest
 import com.example.data.repository.DriverFirestoreRepository
 import com.example.data.repository.DriverPreferencesStore
 import com.example.data.repository.FirebaseProvider
+import com.example.service.DocumentExpiryReminderScheduler
 import com.example.service.DriverLocationService
 import com.example.service.UrgentPushEvent
 import com.example.service.UrgentPushEventBus
@@ -50,8 +53,18 @@ sealed class SessionGateState {
     data class SignedOut(val errorMessage: String? = null) : SessionGateState()
     data class NonDriverAccount(val email: String) : SessionGateState()
     data class SuspendedAccount(val statusLabel: String) : SessionGateState()
-    data class TermsRequired(val profile: DriverProfile, val isSubmitting: Boolean = false, val error: String? = null) : SessionGateState()
-    data class PendingApproval(val profile: DriverProfile) : SessionGateState()
+    data class TermsRequired(
+        val profile: DriverProfile,
+        val termsVersion: String = CURRENT_TERMS_VERSION,
+        val isSubmitting: Boolean = false,
+        val error: String? = null
+    ) : SessionGateState()
+    data class PendingApproval(
+        val profile: DriverProfile,
+        val isUploadingDoc: Boolean = false,
+        val statusMessage: String? = null,
+        val errorMessage: String? = null
+    ) : SessionGateState()
     data class Ready(val uid: String, val profile: DriverProfile) : SessionGateState()
 }
 
@@ -59,6 +72,8 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     companion object {
         private const val TAG = "SessionViewModel"
+        private const val DEFAULT_MAINTENANCE_MESSAGE =
+            "AnyRoller is currently undergoing scheduled maintenance. Please check back shortly."
     }
 
     private val context: Context = application.applicationContext
@@ -77,6 +92,9 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     private var profileJob: Job? = null
     private var hasRunSessionSyncForUid: String? = null
+    private var latestGlobalStatus: GlobalPlatformStatus = GlobalPlatformStatus()
+    private var latestProfileUid: String? = null
+    private var latestProfile: DriverProfile? = null
 
     private val authListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
         handleAuthUserChanged(firebaseAuth.currentUser)
@@ -89,17 +107,30 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         observeUrgentSessionEvents()
     }
 
+    private fun maintenanceMessage(status: GlobalPlatformStatus): String =
+        status.maintenanceMessage?.takeIf { it.isNotBlank() } ?: DEFAULT_MAINTENANCE_MESSAGE
+
+    private fun effectiveTermsVersion(): String =
+        latestGlobalStatus.requiredTermsVersion?.takeIf { it.isNotBlank() } ?: CURRENT_TERMS_VERSION
+
     private fun observeGlobalMaintenanceRealtime() {
         viewModelScope.launch {
             repository.observeGlobalPlatformStatus().collect { status ->
+                val wasInMaintenance = latestGlobalStatus.maintenanceMode ||
+                    _gateState.value is SessionGateState.Maintenance
+                latestGlobalStatus = status
+
                 if (status.maintenanceMode) {
                     DriverLocationService.stop(context)
-                    _gateState.value = SessionGateState.Maintenance(
-                        status.maintenanceMessage?.takeIf { it.isNotBlank() }
-                            ?: "AnyRoller is currently undergoing scheduled maintenance. Please check back shortly."
-                    )
-                } else if (_gateState.value is SessionGateState.Maintenance) {
-                    handleAuthUserChanged(auth.currentUser)
+                    _gateState.value = SessionGateState.Maintenance(maintenanceMessage(status))
+                } else {
+                    val currentUid = auth.currentUser?.uid
+                    val cachedProfile = latestProfile
+                    if (currentUid != null && latestProfileUid == currentUid && cachedProfile != null) {
+                        evaluateComplianceGates(currentUid, cachedProfile)
+                    } else if (wasInMaintenance) {
+                        handleAuthUserChanged(auth.currentUser)
+                    }
                 }
             }
         }
@@ -122,14 +153,19 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     fun checkMaintenanceAndBootstrap() {
         viewModelScope.launch {
-            _gateState.value = SessionGateState.Loading
+            if (!latestGlobalStatus.maintenanceMode) {
+                _gateState.value = SessionGateState.Loading
+            }
             when (val res = ApiClient.safeCall { ApiClient.service.getMaintenanceStatus() }) {
                 is ApiResult.Success -> {
                     if (res.data.maintenanceMode) {
-                        _gateState.value = SessionGateState.Maintenance(
-                            res.data.message?.takeIf { it.isNotBlank() }
-                                ?: "AnyRoller is currently undergoing scheduled maintenance. Please check back shortly."
+                        latestGlobalStatus = latestGlobalStatus.copy(
+                            maintenanceMode = true,
+                            maintenanceMessage = res.data.message?.takeIf { it.isNotBlank() }
+                                ?: latestGlobalStatus.maintenanceMessage
                         )
+                        DriverLocationService.stop(context)
+                        _gateState.value = SessionGateState.Maintenance(maintenanceMessage(latestGlobalStatus))
                         return@launch
                     }
                 }
@@ -138,6 +174,11 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                     Log.w(TAG, "Maintenance status check failed (${res.httpCode})")
                 }
             }
+            if (latestGlobalStatus.maintenanceMode) {
+                DriverLocationService.stop(context)
+                _gateState.value = SessionGateState.Maintenance(maintenanceMessage(latestGlobalStatus))
+                return@launch
+            }
             handleAuthUserChanged(auth.currentUser)
         }
     }
@@ -145,15 +186,30 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     private fun handleAuthUserChanged(user: FirebaseUser?) {
         profileJob?.cancel()
         if (user == null) {
+            latestProfileUid = null
+            latestProfile = null
             hasRunSessionSyncForUid = null
             DriverLocationService.stop(context)
-            _gateState.value = SessionGateState.SignedOut()
+            _gateState.value = if (latestGlobalStatus.maintenanceMode) {
+                SessionGateState.Maintenance(maintenanceMessage(latestGlobalStatus))
+            } else {
+                SessionGateState.SignedOut()
+            }
             return
         }
 
-        _gateState.value = SessionGateState.Loading
+        if (!latestGlobalStatus.maintenanceMode) {
+            _gateState.value = SessionGateState.Loading
+        }
         profileJob = viewModelScope.launch {
             repository.observeDriverProfile(user.uid).collect { profile ->
+                latestProfileUid = user.uid
+                latestProfile = profile
+                if (latestGlobalStatus.maintenanceMode) {
+                    DriverLocationService.stop(context)
+                    _gateState.value = SessionGateState.Maintenance(maintenanceMessage(latestGlobalStatus))
+                    return@collect
+                }
                 if (profile == null) {
                     _gateState.value = SessionGateState.NonDriverAccount(user.email ?: "Unknown account")
                     return@collect
@@ -164,6 +220,11 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun evaluateComplianceGates(uid: String, profile: DriverProfile) {
+        if (latestGlobalStatus.maintenanceMode) {
+            DriverLocationService.stop(context)
+            _gateState.value = SessionGateState.Maintenance(maintenanceMessage(latestGlobalStatus))
+            return
+        }
         if (!profile.hasDriverRole()) {
             _gateState.value = SessionGateState.NonDriverAccount(profile.email.ifBlank { auth.currentUser?.email ?: "" })
             return
@@ -174,8 +235,17 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             _gateState.value = SessionGateState.SuspendedAccount(label)
             return
         }
-        if (profile.termsAcceptedVersion != CURRENT_TERMS_VERSION) {
-            _gateState.value = SessionGateState.TermsRequired(profile)
+        val requiredTermsVersion = effectiveTermsVersion()
+        if (profile.termsAcceptedVersion != requiredTermsVersion) {
+            val existing = _gateState.value as? SessionGateState.TermsRequired
+            _gateState.value = if (existing != null && existing.termsVersion == requiredTermsVersion) {
+                existing.copy(profile = profile)
+            } else {
+                SessionGateState.TermsRequired(
+                    profile = profile,
+                    termsVersion = requiredTermsVersion
+                )
+            }
             return
         }
 
@@ -184,9 +254,16 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             runOncePerSessionBootstrap()
         }
 
+        DocumentExpiryReminderScheduler.syncExpiryReminders(context, profile)
+
         if (!profile.driverApproved) {
             DriverLocationService.stop(context)
-            _gateState.value = SessionGateState.PendingApproval(profile)
+            val existing = _gateState.value as? SessionGateState.PendingApproval
+            _gateState.value = if (existing != null) {
+                existing.copy(profile = profile)
+            } else {
+                SessionGateState.PendingApproval(profile = profile)
+            }
             return
         }
 
@@ -321,12 +398,13 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     fun acceptCurrentTerms(marketingOptIn: Boolean, partnerSharingOptIn: Boolean) {
         val current = _gateState.value as? SessionGateState.TermsRequired ?: return
+        val targetVersion = current.termsVersion.ifBlank { effectiveTermsVersion() }
         viewModelScope.launch {
             _gateState.value = current.copy(isSubmitting = true, error = null)
             val res = ApiClient.safeCall {
                 ApiClient.service.acceptTerms(
                     AcceptTermsRequest(
-                        termsVersion = CURRENT_TERMS_VERSION,
+                        termsVersion = targetVersion,
                         compulsoryAgreed = true,
                         marketingOptIn = marketingOptIn,
                         partnerDataSharingOptIn = partnerSharingOptIn
@@ -335,11 +413,64 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             }
             when (res) {
                 is ApiResult.Success -> {
-                    _statusBanner.value = "Terms v$CURRENT_TERMS_VERSION accepted."
+                    _statusBanner.value = "Terms v$targetVersion accepted."
                     // Snapshot listener on users/{uid} will automatically advance the gate
                 }
                 is ApiResult.Error -> {
                     _gateState.value = current.copy(isSubmitting = false, error = res.message)
+                }
+            }
+        }
+    }
+
+    fun uploadPendingDocument(docType: String, expiryDate: String, uri: Uri) {
+        val current = _gateState.value as? SessionGateState.PendingApproval ?: return
+        val uid = auth.currentUser?.uid ?: return
+        viewModelScope.launch {
+            _gateState.value = current.copy(isUploadingDoc = true, statusMessage = null, errorMessage = null)
+            val uploaded = repository.uploadVerificationDoc(uid, docType, uri)
+            uploaded.onSuccess { url ->
+                val latestDocs = (latestProfile ?: current.profile).verificationDocs
+                val updatedList = latestDocs
+                    .filterNot { it.type == docType }
+                    .map {
+                        mapOf(
+                            "type" to it.type,
+                            "status" to it.status,
+                            "fileUrl" to it.fileUrl,
+                            "expiryDate" to it.expiryDate,
+                            "rejectionReason" to it.rejectionReason
+                        )
+                    } + mapOf(
+                    "type" to docType,
+                    "status" to "pending",
+                    "fileUrl" to url,
+                    "expiryDate" to expiryDate.trim(),
+                    "rejectionReason" to null
+                )
+                val saveRes = repository.updateUserPreferences(uid, mapOf("verificationDocs" to updatedList))
+                val after = _gateState.value as? SessionGateState.PendingApproval
+                if (after != null) {
+                    _gateState.value = if (saveRes.isSuccess) {
+                        after.copy(
+                            isUploadingDoc = false,
+                            statusMessage = "Document uploaded for verification.",
+                            errorMessage = null
+                        )
+                    } else {
+                        after.copy(
+                            isUploadingDoc = false,
+                            errorMessage = saveRes.exceptionOrNull()?.message ?: "Could not save document."
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                val after = _gateState.value as? SessionGateState.PendingApproval
+                if (after != null) {
+                    _gateState.value = after.copy(
+                        isUploadingDoc = false,
+                        errorMessage = err.message ?: "Upload failed. Please try again."
+                    )
                 }
             }
         }

@@ -577,3 +577,122 @@ Run this live walkthrough after applying the P0 fixes on the main platform:
    - Start a test ride and trigger 2-step **Passenger Abandoned** on Android → verify Passenger Web transitions cleanly out of the active ride screen and displays the abandonment notice/fee.
 6. **Stacked Ride Flow (Tests P0-6):**
    - While `in_progress` on Ride A with Stacking enabled, accept Ride B → verify Passenger A keeps live GPS tracking until Ride A finishes, and Passenger B's live tracking activates immediately once Ride A completes.
+
+---
+
+## Master Handover Spec Sync Status (`ANDROID_DRIVER_APP_MASTER_HANDOVER_SPEC.md`)
+
+All 5 workstreams from the main platform's `ANDROID_DRIVER_APP_MASTER_HANDOVER_SPEC.md` are fully synced in the Android Driver app:
+
+1. **Workstream 1 (Dispatch Parity & Eligibility):** Canonical 7 vehicle tiers (`standard`, `electric`, `executive`, `luxury`, `6seater`, `8seater`, `wav`) with automatic legacy migration (`mpv→6seater`, `van→8seater`, `vip→luxury`); Matching Terminal Eligibility guardrail across pending stream, FCM offers, and Auto-Accept (+ optional Min £/hr, Multi-Stop, Only Toward Home filters); Break-mode GPS sync (`onBreak`, `status="busy"`, `lastHeartbeatAtMs`); stacked accept preserves Ride A drop-off; zero direct `ride_requests` writes (`claimOfferedRideTransaction` removed); instant `<1s` timeout rollover via `POST /api/rides/decline`.
+2. **Workstream 2 (Stripe Connect Zero-Money-Loss Payment Hardening):** Full `sessionId`/`checkoutSessionId`/`fallbackToQr`/`verifiedByStripe`/`dispatchPaused` DTO parity; `POST /api/rides/{rideId}/verify-payment`; fixed `auto_card` 3DS/SCA → QR fallback handling and `PaymentHandshakeCard` 3DS retry loop; `"CHECK / CONFIRM PAYMENT"`, `"Switch to Cash"`, `"Back / Cancel Cash Confirmation"` (`cancel_cash_confirm`), and `sync_wait` transitions; `chargesEnabled`/`payoutsEnabled` Stripe verification gating; £50 cash-fee cap dispatch-paused warning banner.
+3. **Workstream 3 (Pricing Parity & £50 Max Tip Cap):** Strictly clamped `tipAmount` (`0..min(50.0, maxTipGbp)`, 0% commission); live `platform_config/rides` fields (`petFee`, `maxTipGbp`, `freeWaitMinutes`, `driverWaitTimeLimitMins`, `abandonmentFee`, `maxPendingPlatformFeesGbp`, `allowMidJourneyEdits`); Priority, Pet Friendly, and dynamic Abandonment fee display across payment, review, and job history breakdowns.
+4. **Workstream 4 (Real-Time Pre-Journey & Mid-Journey Sync):** Explicit `ride_journey_updated` and `ride_tip_added` FCM handlers; monotonic `lastSeenJourneyRevision` & `lastSeenTipAmount` tracking (removed `isModifiedByPassenger` loop); immediate Directions cache/throttle invalidation keyed by `journeyRevision` + `stopsSig`; 14-second auto-dismissible amber notice with signed `fareDeltaGbp` + updated fare and UK TTS announcements.
+5. **Workstream 5 (Rich Offer Badges & Zero-Clutter Lock):** `⚡ PRIORITY`, `🐾 PET (+£3.00)`, `📍 N STOPS`, friendly vehicle tier (`⚡ ELECTRIC`, `6-SEATER`, `8-SEATER`, `♿ WAV`), passenger rating, and `AUTO CARD` / `QR / CARD` / `CASH` badges on the in-app offer sheet, stacked banner, and floating navigation overlay while preserving the owner-locked transparent `#2563EB` Heads-Up Navigation HUD.
+
+---
+
+## Latest Android Driver App Updates & Main Web App / Roller Terminal Sync Handover (v3 — Payment Resilience, Stacked Handoff & Stripe Fee Audit)
+
+This section documents all recent upgrades implemented in the **Android Driver App (`com.anyroller.driver`)** and specifies every corresponding **check, safeguard, and parity enhancement** for the Main Web App agent (`server.ts`, `src/server/*`, Admin Portal, `PassengerBooking.tsx`, and `DriverTerminal.tsx`).
+
+### A. Summary of New Features & Fixes Completed on Android Driver App
+
+1. **Real-Time Admin Portal Sync Hardening:**
+   - **Maintenance Mode Guard:** `SessionViewModel` now prevents live `users/{uid}` updates from overriding an active `platform_config/global.maintenanceMode == true` gate.
+   - **Live Terms Version Enforcement:** Android parses `driverTermsVersion` / `currentTermsVersion` / `termsVersion` / `legalTermsVersion` live from `platform_config/global` and enforces re-acceptance in real time when Admin bumps the terms version.
+2. **UK PHV 5-Document Compliance & Reminder Suite (`DocumentCompliance.kt`, `DocumentExpiryReminderReceiver.kt`, `DocumentReminderBanner.kt`):**
+   - Evaluates all 5 required UK PHV documents (missing, rejected, expired, or expiring within 28 days).
+   - **Once-per-24h Dismissible Banner:** Shown at most once per 24 hours on Idle Home & Menu, dismissible via `(X)` (persisted in `DriverPreferencesStore`).
+   - **Play-Compliant Local Expiry Alarms:** Inexact alarms (`AlarmManager`) at 28 / 14 / 7 / 1 / 0 days before expiry + once-per-24h urgent notification deep-linking directly to the Documents upload screen.
+   - **Direct Upload on Verification Pending Gate:** Drivers waiting for approval can upload/re-upload documents directly from the pending gate screen.
+   - **Go-Online Compliance Warning Dialog:** Prompts drivers with missing/expiring/rejected documents before going online (with 1-tap jump to Documents or "Continue Online").
+3. **Split Voice Read-Out & Alert Chime Controls (`VoiceAlertSection`):**
+   - Separated **Alert & Notification Chimes** (`!muteRideOfferAlerts`) from **3 independent Voice Read-Out toggles** in *Menu → Safety, Audio & Alerts*:
+     1. **Ride & Trip Voice Alerts** (`voiceRideAlertsEnabled`) — offers, journey updates, tips, arrival/speed/fatigue announcements.
+     2. **Chat Message Read-Aloud** (`voiceChatReadAloudEnabled`) — hands-free spoken incoming passenger messages.
+     3. **Turn-by-Turn Navigation Voice** (`voiceNavigationEnabled`) — spoken road guidance.
+   - Toggling any voice section OFF immediately stops active TTS speech (`stopSpeaking()`) while preserving default alert chimes if chimes remain ON.
+4. **Drop-Off Payment Settlement & Real-Time Resilience Suite (`DriverTerminalViewModel.kt`, `ActiveRideOverlays.kt`):**
+   - **Preserves 100% of built-in backend actions:** `auto_card`, `qr_pending`, `qr_manual_close`, `cash_report`, `cash_finalize`, `abandonment`, `verifyRidePayment`.
+   - **Manual QR Fallback on Failed Auto-Card:** Exposes **Generate Stripe QR Code** (`POST /api/rides/create-trip-payment` → `qr_pending`) and **Switch to Cash** directly on `PaymentHandshakeCard` if `auto_card` fails without returning a QR URL.
+   - **Offline Signal Queue & Auto-Retry:** If drop-off or settlement occurs offline (`!isNetworkConnected` or network `IOException` / `httpCode == 0`), Android locks final `paidWaitSeconds` and queues the pending settlement (`AUTO_CARD`, `CREATE_AND_SYNC_QR`, `QR_MANUAL_CLOSE`, `VERIFY_QR`, or `CASH_SUBMIT`), shows an amber **"No Signal — Will Auto-Retry When Back Online"** banner, and automatically retries the exact pending action once `NetworkMonitor` reconnects.
+   - **1-Tap "Send Link" (SMS / WhatsApp / Android Share Sheet):** Alongside **Open Link**, drivers can share the Stripe Checkout URL (`paymentQrUrl`) directly to the passenger or a third-party payer via zero-permission `Intent.ACTION_SEND`.
+   - **1-Tap "Unable to Pay / Log Unpaid Fare (£0)" Escape Hatch:** Modal with quick reason chips (*"Network / Stripe outage — no cash"*, *"Card declined & passenger has no cash"*, *"Passenger left without paying"*) + optional note. Cleanly routes through `cash_report` (`cashCollected = 0.0`) → 45s `awaiting_cash_confirm` → `cash_finalize` (`forceComplete = true`, `cashCollected = 0.0`, `forceCompleteReason = selectedReason`).
+   - **10-Second Background Stripe Verification Polling:** While `rideState == COMPLETED_PAYMENT` with an active `paymentQrUrl` and network connectivity, Android silently polls `POST /api/rides/{rideId}/verify-payment` every 10 seconds so missed Firestore webhooks on patchy 4G still auto-close the trip cleanly.
+5. **Stacked Ride Drop-Off, Payment & Review Handoff Fixes:**
+   - **No Snap-Back During Settlement:** Firestore snapshots showing `status == "in_progress"` no longer kick the driver out of `PaymentHandshakeCard` (or overwrite local Cash switch) during cash, offline, or failed-card settlement.
+   - **Clean Review Lock Before Promoting Ride B:** While rating Passenger A on `REVIEW`, Ride B stays parked in `queuedStackedRide` (preventing premature Ride B chat read-aloud / GPS binding and guaranteeing the CTA reads **"DONE — START NEXT QUEUED RIDE"**).
+   - **Webhook + "Last Job" Guard:** Stripe QR webhook completion now checks `nextQueuedRide == null` before stopping GPS / marking the driver Offline for `lastJob`.
+   - **Instant Route & Binding on Ride B Promotion:** Tapping **Done** on Review immediately reconciles Ride B, binds chat + passenger GPS, and forces an immediate Directions route fetch to Ride B's pickup.
+6. **5-Second High-Contrast Top Payment Confirmation Pop-Up Banner (`DriverTerminalScreen.kt`):**
+   - Pure **white background** with **bright green text, checkmark icon, border, and 5-second countdown bar** (`PaymentSuccessBannerGreen` `#00B85C`) on successful payment — and amber on white (`#D97706`) if an unpaid balance was logged.
+   - Triggers on both API completion (`finishIntoReview`) and Firestore Stripe QR webhook completion, showing **"Payment Received • Deposited to Stripe"**, **Total Fare**, **Your Payout**, and any **Tip**.
+   - Rendered at the root `Scaffold` overlay level so it stays visible for the full 5 seconds across Review, Idle Map, AND immediately promoted Stacked Rides.
+
+---
+
+### B. Required / Recommended Main Web App & Roller Terminal Sync Actions
+
+Please inspect and implement the following items in the main web repository so the backend, Admin Portal, Passenger Web Terminal, and Web Driver Terminal stay 100% synchronized with the Android Driver App:
+
+#### 1. Backend Payment Idempotency & Resilience Safeguards (`server.ts` / `rideLifecycleCommands.ts`) — **HIGH PRIORITY**
+Because Android now automatically retries offline drop-off requests upon reconnect AND polls `verify-payment` every 10s while a QR checkout is open, please verify and harden these backend endpoints:
+- **Idempotency on `POST /api/rides/complete` (`action: "auto_card"`):**
+  - If the ride is already `status === "completed"` or `paymentStatus === "paid"`, immediately return `200 OK` with the finalized ride breakdown instead of creating a second Stripe `PaymentIntent` or throwing `409`.
+  - Pass a deterministic Stripe `idempotencyKey` (e.g., `` `ride-autocard-${rideId}-${finalFarePence}` `` or stored `paymentIntentId` check) when calling `stripe.paymentIntents.create(...)` so a network drop right after Stripe captures cannot cause a double charge on Android's auto-retry.
+- **Idempotency on `POST /api/rides/create-trip-payment`:**
+  - If an open/unexpired Stripe Checkout Session (`checkoutSessionId` + `paymentUrl`) already exists on `ride_requests/{rideId}` for the same fare/wait/tip, return the existing session URL rather than spawning duplicate Stripe Checkout links on retry.
+- **Rate-Limit & Lightweight Check on `POST /api/rides/{rideId}/verify-payment`:**
+  - Android now calls this silently every **10 seconds** while a QR link is displayed (stopping as soon as the trip completes, cancels, or switches to cash).
+  - Verify this route is **excluded from aggressive global 429 rate limits** (or allows ≥12 req/min per driver), returns fast when Firestore already shows `paid`/`completed`, and safely handles simultaneous webhook + poll completion without double-crediting earnings, double-incrementing `totalBusinessMileage`, or double-deducting `pendingPlatformFees`.
+- **Verify `cash_report` (`cashCollected = 0.0`) → `cash_finalize` (`forceComplete = true`, `forceCompleteReason`):**
+  - Confirm that Android's new **Unable to Pay / Log Unpaid Fare (£0)** escape hatch works smoothly end-to-end:
+    1. `cash_report` with `cashCollected: 0` sets `status: "awaiting_cash_confirm"` and prompts the passenger on `PassengerBooking.tsx` for 45 seconds.
+    2. After 45s (or if passenger confirms), `cash_finalize` with `cashCollected: 0`, `forceComplete: true`, and `forceCompleteReason` logs the unpaid fare cleanly on the passenger's debt/pending-charges ledger (and does NOT wrongly penalize the driver's cash-fee ledger for £0 collected if policy says unpaid passenger debt is recovered from the passenger).
+- **Stacked Ride Safety inside `POST /api/rides/complete` & Stripe Webhook:**
+  - Confirm that when Ride A completes while the driver has `queuedRideId` (Ride B) in `driver_status/{uid}` / `live_tracking/{uid}`, the backend does **NOT** mark the driver `offline` (even if `lastJob == true`) and does **NOT** erase `queuedRideId` / `queuedPassengerId` before the driver starts Ride B.
+
+#### 2. Admin Portal & `platform_config/global` Sync
+- Verify Admin Portal writes `driverTermsVersion` (or `currentTermsVersion` / `termsVersion`) to `platform_config/global` whenever Terms & Conditions are updated so Android immediately enforces re-acceptance.
+- Verify Admin approval/rejection of driver documents updates `users/{uid}.verificationDocs` (status, `expiryDate`, `rejectionReason`) cleanly so Android's 5-document compliance evaluator, 24h banner, and expiry alarms stay in exact real-time sync.
+
+#### 3. Passenger Web Terminal (`src/components/passenger/PassengerBooking.tsx`) Sync
+- Confirm that whenever a ride transitions to `awaiting_payment` or `payment_pending` (including after a 3DS/SCA `auto_card` fallback OR after a driver taps Android's new **Generate Stripe QR Code** button), `PassengerBooking.tsx` immediately surfaces a prominent **"Pay Now"** button opening `data.paymentUrl` so passengers don't even have to scan the driver's phone screen if their own app is open.
+- Confirm `PassengerBooking.tsx` handles `awaiting_cash_confirm` cleanly when `reportedCashCollected === 0` (from Android's **Unable to Pay / Log Unpaid Fare (£0)** flow).
+
+#### 4. Web Driver Terminal (`src/components/driver/DriverTerminal.tsx`) Parity Enhancements (Recommended)
+To keep Web drivers in 1:1 parity with Android drivers:
+- Mirror the **5-second white-background / bright-green top Payment Confirmation Pop-Up Banner** (floating over Review, Idle Map, and promoted Stacked Rides so drivers know at a glance their fare was received & deposited to Stripe).
+- Mirror the **1-tap "Unable to Pay / Log Unpaid Fare (£0)"** quick-reason dialog and **10s background Stripe QR verification polling** on the Web Driver Terminal's payment handshake card.
+- Mirror the **Split Voice Read-Out vs. Alert Chimes** toggles if web drivers request independent voice/chime controls.
+- Mirror the **Stacked Ride `REVIEW` Lock** so `DriverTerminal.tsx` keeps Ride B parked in `queuedStackedRide` until the web driver taps Done on Review.
+
+---
+
+### C. Stripe Connect Platform Commission Fee & Deposit Audit (For Main Backend Agent Investigation)
+
+The owner requested an investigation into **what actually happens to the platform commission fee in Stripe Connect** (whether fees accumulate in the Platform Stripe account balance vs. transferring per individual transaction, and whether any safeguards or admin visibility enhancements are needed).
+
+Because the Android workspace does not contain the web backend's `server.ts`, **the Main Web App Agent MUST inspect the following in `server.ts` and report/harden any gaps**:
+
+1. **Audit Charge Architecture (Destination Charges vs. Direct Charges vs. Separate Charges & Transfers):**
+   - Inspect `POST /api/rides/complete` (`auto_card`), `POST /api/rides/create-trip-payment` (Stripe Checkout), and the Stripe webhook handler in `server.ts`.
+   - **Check who pays Stripe's card processing fee** (e.g., ~1.5% + 20p for UK cards, higher for international/Amex):
+     - If using **Destination Charges** (`transfer_data: { destination: driverStripeAccountId }` + `application_fee_amount`): Stripe deducts the **entire card processing fee from the Platform's `application_fee_amount`**! On low-fare rides (e.g., £5–£7 fare with 15% commission = £0.75–£1.05), Stripe's fee + fixed 20p can wipe out or exceed the platform commission unless `application_fee_amount` includes a minimum floor or uses Direct Charges / `on_behalf_of`.
+     - If using **Direct Charges** (created with `{ stripeAccount: driverStripeAccountId }` + `application_fee_amount`): the **driver's Express account** pays Stripe's processing fee, and AnyRoller's Platform Stripe balance receives 100% of `application_fee_amount` net.
+   - Verify **tips (`tipAmount`)** have **0% platform commission** in `application_fee_amount` calculation (`rideFinancialResolver` contract: `v2_excl_tip`).
+
+2. **Audit `pendingPlatformFees` Auto-Deduction & Cash Settlement Math:**
+   - Confirm how cash-trip commission owed (`users/{uid}.pendingPlatformFees`) is auto-deducted on subsequent card/QR trips:
+     - **Safeguard 1 (Cap Check):** Ensure `application_fee_amount` (current trip fee + recovered `pendingPlatformFees`) is strictly clamped below the total charge amount (and leaves driver net >= £0 + 100% of passenger tip) so Stripe never rejects the charge with `application_fee_amount cannot exceed amount`.
+     - **Safeguard 2 (Atomic Post-Payment Decrement):** Confirm `pendingPlatformFees` is decremented **ONLY after payment succeeds** (inside the verified `PaymentIntent.status === "succeeded"` response or idempotent Stripe webhook, guarded by a `feesRecoveredApplied: true` flag on the ride doc) — NEVER before payment clears and NEVER twice if both the webhook and Android's 10s `verify-payment` poll run!
+     - **Safeguard 3 (`POST /api/driver/settle-fees`):** Confirm manual cash-fee settlement payments go straight into the Platform Stripe account balance and clear `pendingPlatformFees` + lift `dispatchPaused` atomically via webhook / session verification.
+
+3. **Verify Platform Stripe Account → Company Bank Payout Flow & Admin Dashboard Visibility:**
+   - **Stripe Standard Behavior:** Platform commission fees (`application_fee_amount` + manual `settle-fees` checkouts) **accumulate in the AnyRoller Platform Stripe account balance** (`Pending` → `Available`, typically 2–3 UK business days). Stripe does **NOT** send individual per-ride bank wires to the company bank account; instead it sweeps accumulated `Available` funds in batched deposits according to **Stripe Dashboard → Settings → Bank accounts and scheduling** (*Automatic Daily/Weekly/Monthly* vs. *Manual Payouts*).
+   - **Recommended Admin Portal Enhancements (to confirm with owner):**
+     - Add a **Platform Treasury / Stripe Commission Card** in the Admin Dashboard displaying live **Platform Stripe `Available` & `Pending` balances** (`stripe.balance.retrieve()`), recent platform payout history (`stripe.payouts.list()`), total uncollected driver cash `pendingPlatformFees` across the fleet, and (if the owner prefers Manual payouts in Stripe) an Admin-only **"Withdraw Platform Balance to Company Bank"** button with 2-step confirmation & idempotency key.
+     - Log a structured **commission ledger entry** per completed ride (`grossFare`, `platformCommission`, `recoveredCashFees`, `stripeProcessingFee`, `netPlatformRevenue`, `driverNetPayout`, `tipAmount`, `stripePaymentIntentId` / `stripeApplicationFeeId`) for clean UK VAT/accounting reconciliation.
+
+

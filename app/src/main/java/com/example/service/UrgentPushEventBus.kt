@@ -13,6 +13,21 @@ sealed class UrgentPushEvent {
     data class RideCancelled(val rideId: String, val reason: String? = null) : UrgentPushEvent()
     data class RideAcceptedElsewhere(val rideId: String) : UrgentPushEvent()
     data class ChatMessageReceived(val rideId: String, val title: String, val body: String) : UrgentPushEvent()
+    data class JourneyUpdated(
+        val rideId: String,
+        val journeyRevision: Int,
+        val fareEstimate: Double?,
+        val fareDeltaGbp: Double?,
+        val dropoff: String?,
+        val dropoffLat: Double?,
+        val dropoffLng: Double?,
+        val stopsCount: Int?,
+        val editSummary: String?
+    ) : UrgentPushEvent()
+    data class TipAdded(
+        val rideId: String,
+        val tipAmount: Double
+    ) : UrgentPushEvent()
     data class DailyLimitReached(val maxHours: Double) : UrgentPushEvent()
     data object AuthRevoked : UrgentPushEvent()
     data class DeepLinkReturned(val path: String) : UrgentPushEvent()

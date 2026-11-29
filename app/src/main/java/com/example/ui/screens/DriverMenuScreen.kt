@@ -92,6 +92,7 @@ import com.example.service.ExternalIntentHelpers
 import com.example.service.FloatingRideOverlayController
 import com.example.service.UrgentPushEventBus
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.DocumentReminderBanner
 import com.example.ui.theme.AnyRollerBgInput
 import com.example.ui.theme.AnyRollerBgPrimary
 import com.example.ui.theme.AnyRollerBgSecondary
@@ -109,6 +110,7 @@ import com.example.viewmodel.DriverOverlayRoute
 import com.example.viewmodel.DriverTab
 import com.example.viewmodel.DriverTerminalUiState
 import com.example.viewmodel.DriverTerminalViewModel
+import com.example.viewmodel.VoiceAlertSection
 
 /**
  * Logically grouped & ordered AnyRoller Driver Menu & Settings:
@@ -390,7 +392,17 @@ fun DriverMenuScreen(
                 }
             }
 
+            if (state.showDocumentReminderBanner) {
+                DocumentReminderBanner(
+                    summary = state.documentCompliance,
+                    onOpenDocuments = { viewModel.openOverlay(DriverOverlayRoute.DOCUMENTS) },
+                    onDismissFor24Hours = { viewModel.dismissDocumentReminderBanner() },
+                    bannerTestTag = "menu_document_reminder_banner"
+                )
+            }
+
             if (state.needsStripeSetup) {
+                val hasPartialStripe = state.stripeAccountStatus.connected || !state.profile.stripeAccountId.isNullOrBlank()
                 Surface(
                     onClick = { viewModel.launchStripeConnectOnboarding() },
                     color = AnyRollerBlue.copy(alpha = 0.14f),
@@ -404,22 +416,34 @@ fun DriverMenuScreen(
                         Icon(Icons.Rounded.AccountBalance, contentDescription = null, tint = AnyRollerBlue)
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Payments Setup Required", style = MaterialTheme.typography.labelLarge, color = AnyRollerBlue)
-                            Text("Tap to connect your UK bank account via Stripe Express for payouts.", style = MaterialTheme.typography.bodySmall, color = AnyRollerTextSecondary)
+                            Text(
+                                if (hasPartialStripe) "Finish Stripe Verification" else "Payments Setup Required",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = AnyRollerBlue
+                            )
+                            Text(
+                                if (hasPartialStripe) "Complete Stripe verification so charges & payouts stay enabled."
+                                else "Tap to connect your UK bank account via Stripe Express for payouts.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AnyRollerTextSecondary
+                            )
                         }
                         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = AnyRollerBlue)
                     }
                 }
             }
 
-            if (state.pendingFeesAmount > 0.0) {
+            if (state.pendingFeesAmount > 0.0 || state.feeStatus.dispatchPaused) {
+                val feeCap = state.feeStatus.maxPendingPlatformFeesGbp
+                    .takeIf { it > 0.0 } ?: state.platformConfig.maxPendingPlatformFeesGbp.coerceAtLeast(1.0)
+                val paused = state.feeStatus.dispatchPaused || state.pendingFeesAmount >= feeCap
                 Surface(
                     onClick = { viewModel.launchSettlePlatformFees() },
-                    color = AnyRollerRed.copy(alpha = 0.14f),
+                    color = AnyRollerRed.copy(alpha = if (paused) 0.2f else 0.14f),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, AnyRollerRed.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                        .border(1.dp, AnyRollerRed.copy(alpha = if (paused) 0.85f else 0.55f), RoundedCornerShape(16.dp))
                         .testTag("menu_pending_fees_banner")
                 ) {
                     Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -427,11 +451,17 @@ fun DriverMenuScreen(
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "Pending Platform Fees (£%.2f)".format(state.pendingFeesAmount),
+                                if (paused) "Dispatch Paused — Settle £%.2f Fees".format(state.pendingFeesAmount)
+                                else "Pending Platform Fees (£%.2f)".format(state.pendingFeesAmount),
                                 style = MaterialTheme.typography.labelLarge,
                                 color = AnyRollerRed
                             )
-                            Text("Tap to settle cash-trip commission balance and keep dispatch uninterrupted.", style = MaterialTheme.typography.bodySmall, color = AnyRollerTextSecondary)
+                            Text(
+                                if (paused) "£%.0f cash fee cap reached — settle now to resume rides.".format(feeCap)
+                                else "Auto-deducted from card trips, or tap to settle anytime.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AnyRollerTextSecondary
+                            )
                         }
                         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = AnyRollerRed)
                     }
@@ -657,6 +687,37 @@ fun DriverMenuScreen(
                                     )
                                 }
                             }
+                            Text("Min Est. Hourly Rate (£/hr)", style = MaterialTheme.typography.labelSmall, color = AnyRollerTextMuted)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                listOf(0.0 to "Off", 20.0 to "£20", 25.0 to "£25", 30.0 to "£30").forEach { (rate, label) ->
+                                    val sel = cockpit.autoAcceptMinGbpPerHour == rate
+                                    ChipOption(
+                                        label = label,
+                                        selected = sel,
+                                        testTag = "auto_accept_hourly_${rate.toInt()}",
+                                        onClick = { viewModel.updateCockpitSettings { it.copy(autoAcceptMinGbpPerHour = rate) } },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            MenuSwitchRow(
+                                title = "Allow Multi-Stop Trips",
+                                subtitle = "Auto-accept rides with intermediate stops",
+                                checked = cockpit.autoAcceptAllowMultiStop,
+                                testTag = "switch_auto_accept_multistop",
+                                onCheckedChange = { allow ->
+                                    viewModel.updateCockpitSettings { it.copy(autoAcceptAllowMultiStop = allow) }
+                                }
+                            )
+                            MenuSwitchRow(
+                                title = "Only Toward Home",
+                                subtitle = "Only auto-accept rides heading toward your saved Home address",
+                                checked = cockpit.autoAcceptOnlyTowardHome,
+                                testTag = "switch_auto_accept_toward_home",
+                                onCheckedChange = { onlyHome ->
+                                    viewModel.updateCockpitSettings { it.copy(autoAcceptOnlyTowardHome = onlyHome) }
+                                }
+                            )
                         }
                     }
                 }
@@ -889,32 +950,51 @@ fun DriverMenuScreen(
 
                 HorizontalDivider(color = AnyRollerBorder)
 
+                Text(
+                    text = "Alert Tunes & Voice Read-Aloud Controls",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AnyRollerTextMuted
+                )
+
                 MenuSwitchRow(
-                    title = "Mute Ride Offer Alerts",
-                    subtitle = "Silence chime for incoming ride offers",
-                    checked = profile.muteRideOfferAlerts,
-                    testTag = "switch_mute_offers",
+                    title = "Default Alert & Notification Chimes",
+                    subtitle = "Play chimes for ride offers, updates, cancellations & chat messages",
+                    checked = !profile.muteRideOfferAlerts,
+                    testTag = "switch_alert_chimes",
                     onCheckedChange = { enabled ->
                         pendingToggleConfirm = Triple(
-                            if (enabled) "Mute Ride Offer Alerts?" else "Unmute Ride Offer Alerts?",
-                            if (enabled) "Incoming ride offer chimes will be silenced. You may miss offers if not watching the screen."
-                            else "Incoming ride offer chimes will play normally.",
-                            { viewModel.updateUserPref("muteRideOfferAlerts", enabled) }
+                            if (enabled) "Enable Alert Chimes?" else "Silence Alert Chimes?",
+                            if (enabled) "Default in-app alert chimes will play for offers, updates, and chat."
+                            else "In-app alert chimes will be silenced. You may miss offers if not watching the screen.",
+                            { viewModel.setAlertChimesEnabled(enabled) }
                         )
                     }
                 )
                 MenuSwitchRow(
-                    title = "Mute Heads-Up Voice & Chat Read-Aloud",
-                    subtitle = "Silence spoken navigation callouts and hands-free passenger messages",
-                    checked = profile.muteHeadsUpVolume,
-                    testTag = "switch_mute_headsup",
+                    title = "Voice Ride & Trip Alerts",
+                    subtitle = "Spoken ride offers, updates, tips, cancellations, arrival & speed nudges",
+                    checked = state.effectiveVoiceRideAlertsEnabled,
+                    testTag = "switch_voice_ride_alerts",
                     onCheckedChange = { enabled ->
-                        pendingToggleConfirm = Triple(
-                            if (enabled) "Mute Heads-Up Voice?" else "Unmute Heads-Up Voice?",
-                            if (enabled) "Spoken turn-by-turn directions and hands-free chat read-aloud will be muted."
-                            else "Spoken navigation directions and incoming passenger messages will be read aloud.",
-                            { viewModel.updateUserPref("muteHeadsUpVolume", enabled) }
-                        )
+                        viewModel.setVoiceSectionEnabled(VoiceAlertSection.RIDE_AND_TRIP_ALERTS, enabled)
+                    }
+                )
+                MenuSwitchRow(
+                    title = "Passenger Chat Voice Read-Aloud",
+                    subtitle = "Read incoming passenger chat messages aloud hands-free",
+                    checked = state.effectiveVoiceChatReadAloudEnabled,
+                    testTag = "switch_voice_chat_readout",
+                    onCheckedChange = { enabled ->
+                        viewModel.setVoiceSectionEnabled(VoiceAlertSection.CHAT_READ_ALOUD, enabled)
+                    }
+                )
+                MenuSwitchRow(
+                    title = "Turn-by-Turn Navigation Voice",
+                    subtitle = "Spoken in-app UK road directions & arrival callouts",
+                    checked = state.effectiveVoiceNavigationEnabled,
+                    testTag = "switch_voice_navigation",
+                    onCheckedChange = { enabled ->
+                        viewModel.setVoiceSectionEnabled(VoiceAlertSection.NAVIGATION_VOICE, enabled)
                     }
                 )
                 MenuSwitchRow(

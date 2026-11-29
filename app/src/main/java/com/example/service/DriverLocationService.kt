@@ -51,22 +51,30 @@ class DriverLocationService : Service() {
 
         const val EXTRA_DRIVER_NAME = "extra_driver_name"
         const val EXTRA_IS_ON_RIDE = "extra_is_on_ride"
+        const val EXTRA_IS_ON_BREAK = "extra_is_on_break"
 
-        fun start(context: Context, driverName: String, isOnRide: Boolean = false) {
+        fun start(context: Context, driverName: String, isOnRide: Boolean = false, isOnBreak: Boolean = false) {
             val intent = Intent(context, DriverLocationService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_DRIVER_NAME, driverName)
                 putExtra(EXTRA_IS_ON_RIDE, isOnRide)
+                putExtra(EXTRA_IS_ON_BREAK, isOnBreak)
             }
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun updateOnRide(context: Context, driverName: String, isOnRide: Boolean) {
+        fun updateOnRide(
+            context: Context,
+            driverName: String,
+            isOnRide: Boolean,
+            isOnBreak: Boolean = false
+        ) {
             if (!UrgentPushEventBus.isLocationServiceRunning.value) return
             val intent = Intent(context, DriverLocationService::class.java).apply {
                 action = ACTION_UPDATE_STATE
                 putExtra(EXTRA_DRIVER_NAME, driverName)
                 putExtra(EXTRA_IS_ON_RIDE, isOnRide)
+                putExtra(EXTRA_IS_ON_BREAK, isOnBreak)
             }
             context.startService(intent)
         }
@@ -88,6 +96,7 @@ class DriverLocationService : Service() {
     private var locationCallback: LocationCallback? = null
     private var driverName: String = "AnyRoller Driver"
     private var isOnRide: Boolean = false
+    private var isOnBreak: Boolean = false
     private var lastWriteMs: Long = 0L
 
     override fun onCreate() {
@@ -108,6 +117,7 @@ class DriverLocationService : Service() {
                 val previousOnRide = isOnRide
                 driverName = intent.getStringExtra(EXTRA_DRIVER_NAME) ?: driverName
                 isOnRide = intent.getBooleanExtra(EXTRA_IS_ON_RIDE, isOnRide)
+                isOnBreak = intent.getBooleanExtra(EXTRA_IS_ON_BREAK, isOnBreak)
                 updateNotification()
                 if (previousOnRide != isOnRide && locationCallback != null) {
                     startLocationUpdates()
@@ -117,6 +127,7 @@ class DriverLocationService : Service() {
             else -> {
                 driverName = intent?.getStringExtra(EXTRA_DRIVER_NAME) ?: driverName
                 isOnRide = intent?.getBooleanExtra(EXTRA_IS_ON_RIDE, false) ?: false
+                isOnBreak = intent?.getBooleanExtra(EXTRA_IS_ON_BREAK, false) ?: false
                 startForegroundWithLocation()
                 startLocationUpdates()
                 startHeartbeatLoop()
@@ -152,10 +163,10 @@ class DriverLocationService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val statusText = if (isOnRide) {
-            "On active trip — sharing live GPS with rider"
-        } else {
-            "Online & waiting for ride offers"
+        val statusText = when {
+            isOnRide -> "On active trip — sharing live GPS with rider"
+            isOnBreak -> "On Coffee Break — new ride offers paused"
+            else -> "Online & waiting for ride offers"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -244,7 +255,8 @@ class DriverLocationService : Service() {
                             driverName = driverName,
                             vehicleCategory = categories.firstOrNull() ?: "standard",
                             vehicleCategories = categories,
-                            isPetFriendly = petFriendly
+                            isPetFriendly = petFriendly,
+                            isOnBreak = isOnBreak
                         )
                     }
                 }

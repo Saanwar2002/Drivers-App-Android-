@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +30,7 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.HourglassTop
@@ -73,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.model.CURRENT_TERMS_VERSION
 import com.example.data.model.DriverProfile
+import com.example.data.model.REQUIRED_DRIVER_DOCUMENTS
 import com.example.data.network.ApiClient
 import com.example.service.ExternalIntentHelpers
 import com.example.ui.theme.AnyRollerBgInput
@@ -476,27 +481,220 @@ fun SuspendedGateScreen(statusLabel: String, onSignOut: () -> Unit) {
 }
 
 @Composable
-fun PendingApprovalGateScreen(profile: DriverProfile, onSignOut: () -> Unit) {
+fun PendingApprovalGateScreen(
+    profile: DriverProfile,
+    isUploading: Boolean = false,
+    statusMessage: String? = null,
+    errorMessage: String? = null,
+    onUploadDocument: (docType: String, expiryDate: String, uri: Uri) -> Unit = { _, _, _ -> },
+    onSignOut: () -> Unit
+) {
     val context = LocalContext.current
     val uploadedCount = profile.verificationDocs.count { !it.fileUrl.isNullOrBlank() }
-    GateInfoLayout(
-        icon = Icons.Rounded.HourglassTop,
-        accent = AnyRollerOrange,
-        title = "Verification Pending",
-        body = "Welcome ${profile.fullName}. Your driver profile is under compliance review ($uploadedCount/5 documents on file). Once approved by AnyRoller Ops, your Driver Terminal unlocks automatically.",
-        primaryLabel = "Check Documents on Web",
-        onPrimary = {
-            ExternalIntentHelpers.openCustomTab(context, "${ApiClient.resolvedBaseUrl.trimEnd('/')}/driver-terminal")
-        },
-        primaryTag = "pending_docs_button",
-        secondaryLabel = "Sign Out",
-        onSecondary = onSignOut
-    )
+    val verifiedCount = profile.verificationDocs.count { it.status.lowercase() in setOf("approved", "verified") }
+    var expiryDateInput by remember { mutableStateOf("2027-12-31") }
+    var uploadingType by remember { mutableStateOf<String?>(null) }
+
+    val docPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val type = uploadingType
+        if (uri != null && type != null) {
+            onUploadDocument(type, expiryDateInput, uri)
+        }
+        uploadingType = null
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AnyRollerBgPrimary)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 560.dp)
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Surface(
+                color = AnyRollerBgSecondary,
+                shape = RoundedCornerShape(22.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, AnyRollerOrange.copy(alpha = 0.55f), RoundedCornerShape(22.dp))
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(AnyRollerOrange.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.HourglassTop,
+                                contentDescription = null,
+                                tint = AnyRollerOrange,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Verification Pending",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = AnyRollerTextPrimary
+                            )
+                            Text(
+                                text = "$uploadedCount/5 uploaded • $verifiedCount/5 verified",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = AnyRollerOrange
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "Welcome ${profile.fullName}. Upload any missing, rejected, or expired compliance documents below. Once AnyRoller Ops approves your profile, the Driver Terminal unlocks automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AnyRollerTextSecondary
+                    )
+                    if (!statusMessage.isNullOrBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(statusMessage, style = MaterialTheme.typography.bodySmall, color = AnyRollerGreen)
+                    }
+                    if (!errorMessage.isNullOrBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(errorMessage, style = MaterialTheme.typography.bodySmall, color = AnyRollerRed)
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = expiryDateInput,
+                onValueChange = { expiryDateInput = it },
+                label = { Text("Expiry Date for Next Upload (YYYY-MM-DD)") },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = AnyRollerGreen,
+                    unfocusedBorderColor = AnyRollerBorder,
+                    focusedTextColor = AnyRollerTextPrimary,
+                    unfocusedTextColor = AnyRollerTextPrimary,
+                    focusedContainerColor = AnyRollerBgInput,
+                    unfocusedContainerColor = AnyRollerBgInput
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("pending_doc_expiry_input")
+            )
+
+            REQUIRED_DRIVER_DOCUMENTS.forEach { (typeKey, label) ->
+                val existing = profile.verificationDocs.firstOrNull { it.type == typeKey }
+                val status = existing?.status ?: "missing"
+                val statusColor = when (status.lowercase()) {
+                    "approved", "verified" -> AnyRollerGreen
+                    "pending" -> AnyRollerOrange
+                    "rejected", "expired" -> AnyRollerRed
+                    else -> AnyRollerTextMuted
+                }
+                val needsAction = status.lowercase() !in setOf("approved", "verified", "pending")
+                Surface(
+                    color = AnyRollerBgSecondary,
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            width = 1.dp,
+                            color = if (needsAction) statusColor.copy(alpha = 0.55f) else AnyRollerBorder,
+                            shape = RoundedCornerShape(18.dp)
+                        )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(label, style = MaterialTheme.typography.titleSmall, color = AnyRollerTextPrimary)
+                            Text(
+                                text = "Status: ${status.uppercase()}" + (existing?.expiryDate?.takeIf { it.isNotBlank() }?.let { " • Exp $it" } ?: ""),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = statusColor
+                            )
+                            if (!existing?.rejectionReason.isNullOrBlank()) {
+                                Text(
+                                    text = "Note: ${existing?.rejectionReason}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AnyRollerRed
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        OutlinedButton(
+                            onClick = {
+                                uploadingType = typeKey
+                                docPicker.launch(arrayOf("image/*", "application/pdf"))
+                            },
+                            enabled = !isUploading,
+                            modifier = Modifier.testTag("pending_upload_doc_$typeKey")
+                        ) {
+                            if (isUploading && uploadingType == typeKey) {
+                                CircularProgressIndicator(
+                                    color = AnyRollerGreen,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudUpload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = AnyRollerGreen
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = if (existing?.fileUrl.isNullOrBlank()) "Upload" else "Replace",
+                                    color = AnyRollerTextPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = {
+                        ExternalIntentHelpers.openCustomTab(context, "${ApiClient.resolvedBaseUrl.trimEnd('/')}/driver-terminal")
+                    },
+                    modifier = Modifier.testTag("pending_docs_button")
+                ) {
+                    Text("Open Web Portal", color = AnyRollerTextSecondary)
+                }
+                TextButton(
+                    onClick = onSignOut,
+                    modifier = Modifier.testTag("pending_signout_button")
+                ) {
+                    Text("Sign Out", color = AnyRollerRed, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
 }
 
 @Composable
 fun LegalTermsGateScreen(
     profile: DriverProfile,
+    termsVersion: String = CURRENT_TERMS_VERSION,
     isSubmitting: Boolean,
     errorMessage: String?,
     onAccept: (Boolean, Boolean) -> Unit,
@@ -533,7 +731,7 @@ fun LegalTermsGateScreen(
                     Spacer(Modifier.width(10.dp))
                     Column {
                         Text("Driver Terms & Privacy", style = MaterialTheme.typography.titleLarge, color = AnyRollerTextPrimary)
-                        Text("Version $CURRENT_TERMS_VERSION • Required", style = MaterialTheme.typography.labelSmall, color = AnyRollerGreen)
+                        Text("Version $termsVersion • Required", style = MaterialTheme.typography.labelSmall, color = AnyRollerGreen)
                     }
                 }
                 Spacer(Modifier.height(14.dp))
@@ -570,7 +768,7 @@ fun LegalTermsGateScreen(
                         modifier = Modifier.testTag("terms_agree_checkbox")
                     )
                     Text(
-                        "I accept the Driver Terms & Privacy Policy (v$CURRENT_TERMS_VERSION)",
+                        "I accept the Driver Terms & Privacy Policy (v$termsVersion)",
                         style = MaterialTheme.typography.bodySmall,
                         color = AnyRollerTextPrimary
                     )

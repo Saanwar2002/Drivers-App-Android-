@@ -47,6 +47,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.service.AnyRollerMessagingService
+import com.example.service.DocumentExpiryReminderReceiver
+import com.example.service.DocumentExpiryReminderScheduler
 import com.example.service.FloatingRideOverlayController
 import com.example.service.UrgentPushEvent
 import com.example.service.UrgentPushEventBus
@@ -65,6 +67,7 @@ import com.example.ui.theme.AnyRollerGreen
 import com.example.ui.theme.AnyRollerOrange
 import com.example.ui.theme.AnyRollerRed
 import com.example.ui.theme.AnyRollerTextMuted
+import com.example.viewmodel.DriverOverlayRoute
 import com.example.viewmodel.DriverTerminalUiState
 import com.example.viewmodel.DriverTerminalViewModel
 import com.example.viewmodel.SessionGateState
@@ -77,6 +80,7 @@ class MainActivity : ComponentActivity() {
     private val terminalViewModel: DriverTerminalViewModel by viewModels()
     private val isInPipModeState = mutableStateOf(false)
     private val isInMultiWindowState = mutableStateOf(false)
+    private val pendingOpenDocumentsFromNotif = mutableStateOf(false)
     private var isActivityResumed: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -87,6 +91,7 @@ class MainActivity : ComponentActivity() {
             UrgentPushEventBus.setSplitScreenMode(isInMultiWindowMode && !isInPictureInPictureMode)
         }
         AnyRollerMessagingService.createNotificationChannels(applicationContext)
+        DocumentExpiryReminderScheduler.ensureChannel(applicationContext)
         handleIncomingIntent(intent)
 
         setContent {
@@ -205,6 +210,7 @@ class MainActivity : ComponentActivity() {
 
                     is SessionGateState.TermsRequired -> LegalTermsGateScreen(
                         profile = gate.profile,
+                        termsVersion = gate.termsVersion,
                         isSubmitting = gate.isSubmitting,
                         errorMessage = gate.error,
                         onAccept = { marketing, partner ->
@@ -215,6 +221,12 @@ class MainActivity : ComponentActivity() {
 
                     is SessionGateState.PendingApproval -> PendingApprovalGateScreen(
                         profile = gate.profile,
+                        isUploading = gate.isUploadingDoc,
+                        statusMessage = gate.statusMessage,
+                        errorMessage = gate.errorMessage,
+                        onUploadDocument = { docType, expiryDate, uri ->
+                            sessionViewModel.uploadPendingDocument(docType, expiryDate, uri)
+                        },
                         onSignOut = { sessionViewModel.signOut() }
                     )
 
@@ -230,6 +242,12 @@ class MainActivity : ComponentActivity() {
                                     if (!granted) {
                                         notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                     }
+                                }
+                            }
+                            LaunchedEffect(gate.uid, pendingOpenDocumentsFromNotif.value) {
+                                if (pendingOpenDocumentsFromNotif.value) {
+                                    pendingOpenDocumentsFromNotif.value = false
+                                    terminalViewModel.openOverlay(DriverOverlayRoute.DOCUMENTS)
                                 }
                             }
 
@@ -336,6 +354,14 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(FloatingRideOverlayController.EXTRA_OPEN_CHAT)
             if (terminalViewModel.uiState.value.activeRide != null) {
                 terminalViewModel.setChatSheetVisible(true)
+            }
+        }
+        if (intent?.getBooleanExtra(DocumentExpiryReminderReceiver.EXTRA_OPEN_DOCUMENTS, false) == true) {
+            intent.removeExtra(DocumentExpiryReminderReceiver.EXTRA_OPEN_DOCUMENTS)
+            if (sessionViewModel.gateState.value is SessionGateState.Ready) {
+                terminalViewModel.openOverlay(DriverOverlayRoute.DOCUMENTS)
+            } else {
+                pendingOpenDocumentsFromNotif.value = true
             }
         }
         val data = intent?.data

@@ -105,6 +105,9 @@ interface AnyRollerApiService {
     @POST("/api/rides/complete")
     suspend fun completeRide(@Body body: RideCompleteRequest): Response<CompleteRideResponse>
 
+    @POST("/api/rides/{rideId}/verify-payment")
+    suspend fun verifyRidePayment(@Path("rideId") rideId: String): Response<CompleteRideResponse>
+
     @POST("/api/rides/cancel")
     suspend fun cancelRide(@Body body: RideCancelRequest): Response<GenericSuccessResponse>
 
@@ -127,7 +130,7 @@ interface AnyRollerApiService {
 
     @POST("/api/stripe/create-connect-account")
     suspend fun createConnectAccount(
-        @Body body: Map<String, String> = mapOf("returnTarget" to "driver-terminal")
+        @Body body: Map<String, String> = mapOf("returnTarget" to "driver-return")
     ): Response<StripeUrlResponse>
 
     @POST("/api/stripe/create-login-link")

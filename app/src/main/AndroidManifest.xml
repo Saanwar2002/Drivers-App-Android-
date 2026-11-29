@@ -112,6 +112,11 @@
             android:name=".service.ScheduledRideReminderReceiver"
             android:exported="false" />
 
+        <!-- Local Document Expiry Reminder BroadcastReceiver (28d, 14d, 7d, 1d, 0d before expiry) -->
+        <receiver
+            android:name=".service.DocumentExpiryReminderReceiver"
+            android:exported="false" />
+
         <!-- FileProvider for Gold Driver CSV Earnings & Expense Export -->
         <provider
             android:name="androidx.core.content.FileProvider"

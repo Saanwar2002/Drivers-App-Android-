@@ -25,3 +25,8 @@ val AnyRollerPurple = Color(0xFFAF52DE)
 // Transparent background, #2563EB text, #FFFFFF 90% drop shadow, zero text stroke
 val LockedHudBlueText = Color(0xFF2563EB)
 val LockedHudWhiteShadow = Color(0xE6FFFFFF)
+
+// High-contrast top payment confirmation pop-up banner tokens (pure white surface)
+val PaymentSuccessBannerGreen = Color(0xFF00B85C)
+val PaymentSuccessBannerGreenDark = Color(0xFF008F47)
+val PaymentUnpaidBannerAmber = Color(0xFFD97706)

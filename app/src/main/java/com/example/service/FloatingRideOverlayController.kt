@@ -20,6 +20,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.MainActivity
+import com.example.data.model.normalizeLegacyVehicleCategory
 import com.example.viewmodel.DriverTerminalUiState
 import com.example.viewmodel.TerminalRideState
 import kotlin.math.abs
@@ -632,12 +633,32 @@ class FloatingRideOverlayController(
             fareText.text = "£%.2f".format(activeOffer.fareEstimate)
             minimizeBtn.visibility = View.GONE
 
-            passengerNameText.text = if (isStacked) "Queued after current drop-off" else "Incoming Dispatch"
+            val normTier = normalizeLegacyVehicleCategory(activeOffer.vehicleCategory)
+            val stopsCount = maxOf(activeOffer.stops.size, activeOffer.stopCount)
+            val payTag = when {
+                activeOffer.paymentMethod.equals("cash", ignoreCase = true) -> "CASH"
+                activeOffer.hasCardOnFile -> "AUTO CARD"
+                else -> "QR / CARD"
+            }
+            val badgeParts = buildList {
+                if (activeOffer.isPriority || activeOffer.priorityFee > 0.0) add("⚡ PRIORITY")
+                if (activeOffer.isPetFriendly || activeOffer.petFee > 0.0) add("🐾 PET")
+                if (stopsCount > 0) add("📍 $stopsCount ${if (stopsCount == 1) "STOP" else "STOPS"}")
+                if (normTier == "electric") add("⚡ ELECTRIC") else if (normTier != "standard") add(normTier.uppercase())
+                add("★ %.1f".format(activeOffer.passengerRating))
+                add(payTag)
+            }
+            passengerNameText.text = if (isStacked) "Queued after drop-off • ${badgeParts.take(2).joinToString(" • ")}" else badgeParts.joinToString(" • ")
             etaDistText.text = if (activeOffer.distanceMiles > 0.0) {
                 "%.1f mi".format(activeOffer.distanceMiles)
             } else ""
             addressText.text = "${activeOffer.pickupAddress} → ${activeOffer.dropoffAddress}"
-            notesText.visibility = View.GONE
+            if (isStacked && badgeParts.size > 2) {
+                notesText.text = badgeParts.drop(2).joinToString(" • ")
+                notesText.visibility = View.VISIBLE
+            } else {
+                notesText.visibility = View.GONE
+            }
 
             normalActionsRow.visibility = View.GONE
             expandedActionsRow.visibility = View.GONE

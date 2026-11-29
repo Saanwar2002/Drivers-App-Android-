@@ -244,7 +244,7 @@ data class RideDeclineRequest(
 @JsonClass(generateAdapter = true)
 data class RideTransitionRequest(
     val rideId: String,
-    val action: String, // arrived | in_progress | stop_progress | early_completion_reason | update_eta
+    val action: String, // arrived | in_progress | stop_progress | early_completion_reason | update_eta | sync_wait | cancel_cash_confirm
     val paidWaitSeconds: Int? = null,
     val currentStopIndex: Int? = null,
     val earlyCompletionReason: String? = null,
@@ -274,6 +274,7 @@ data class CreateTripPaymentRequest(
 data class CreateTripPaymentResponse(
     val success: Boolean = false,
     val url: String? = null,
+    val sessionId: String? = null,
     val intentId: String? = null,
     val effectiveBaseFare: Double? = null,
     val sanitizedTip: Double? = null,
@@ -291,6 +292,7 @@ data class RideCompleteRequest(
     val forceCompleteReason: String? = null,
     val earlyCompletionReason: String? = null,
     val paymentUrl: String? = null,
+    val checkoutSessionId: String? = null,
     val abandonmentFee: Double? = null
 )
 
@@ -298,7 +300,10 @@ data class RideCompleteRequest(
 @JsonClass(generateAdapter = true)
 data class CompleteRideResponse(
     val success: Boolean = false,
+    val rideId: String? = null,
     val status: String? = null,
+    val paymentStatus: String? = null,
+    val paymentMethod: String? = null,
     val awaitingCashConfirm: Boolean = false,
     val unpaidBalance: Double? = null,
     val finalFare: Double? = null,
@@ -306,6 +311,13 @@ data class CompleteRideResponse(
     val totalFarePaid: Double? = null,
     val driverEarnings: Double? = null,
     val platformFee: Double? = null,
+    val cashFeesRecoveredGbp: Double? = null,
+    val fallbackToQr: Boolean = false,
+    val fallbackReason: String? = null,
+    val fallbackMessage: String? = null,
+    val paymentUrl: String? = null,
+    val sessionId: String? = null,
+    val verifiedByStripe: Boolean = false,
     val message: String? = null,
     val error: String? = null
 )
@@ -357,8 +369,14 @@ data class StripeUrlResponse(
 @Keep
 @JsonClass(generateAdapter = true)
 data class FeeSettlementStatusResponse(
+    val settled: Boolean = false,
+    val status: String? = null,
     val pendingPlatformFees: Double = 0.0,
     val hasPendingFees: Boolean = false,
+    val maxPendingPlatformFeesGbp: Double = 50.0,
+    val dispatchPaused: Boolean = false,
+    val lastFeeSettlementAmount: Double = 0.0,
+    val lastAutoFeeRecoveryAmount: Double = 0.0,
     val currency: String = "gbp"
 )
 

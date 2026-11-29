@@ -226,6 +226,11 @@ class DriverAudioFeedback(context: Context) {
         }
     }
 
+    fun stopSpeaking() {
+        abandonNavAudioFocus()
+        runCatching { tts?.stop() }
+    }
+
     fun release() {
         abandonNavAudioFocus()
         runCatching {

@@ -519,7 +519,12 @@ fun DriverJobsScreen(
                         items(filteredCompleted, key = { it.id }) { ride ->
                             val summary = resolveRideFinancialSummary(
                                 ride,
-                                FallbackFareConfig(state.activeCommissionRate, state.platformConfig.fixedTripFee)
+                                FallbackFareConfig(
+                                    commissionRate = state.activeCommissionRate,
+                                    fixedTripFee = state.platformConfig.fixedTripFee,
+                                    maxTipGbp = state.platformConfig.maxTipGbp,
+                                    abandonmentFee = state.platformConfig.abandonmentFee
+                                )
                             )
                             val isExpanded = expandedRideId == ride.id
                             Surface(
@@ -577,11 +582,18 @@ fun DriverJobsScreen(
                                         if (summary.tipAmount > 0.0) {
                                             FareBreakdownRow("Passenger Tip (100% Yours)", "+£%.2f".format(summary.tipAmount), valueColor = AnyRollerGreen)
                                         }
-                                        if (ride.priorityFee > 0.0) {
-                                            FareBreakdownRow("Priority Booking Fee", "+£%.2f".format(ride.priorityFee), valueColor = AnyRollerBlue)
+                                        if (ride.isPriority || ride.priorityFee > 0.0) {
+                                            val pFee = ride.priorityFee.takeIf { it > 0.0 } ?: state.platformConfig.priorityFee
+                                            FareBreakdownRow("Priority Booking Fee", "+£%.2f".format(pFee), valueColor = AnyRollerBlue)
                                         }
-                                        if (ride.abandonmentFee > 0.0) {
-                                            FareBreakdownRow("Abandonment Fee", "+£%.2f".format(ride.abandonmentFee), valueColor = AnyRollerOrange)
+                                        if (ride.isPetFriendly || ride.petFee > 0.0) {
+                                            val petFee = ride.petFee.takeIf { it > 0.0 } ?: state.platformConfig.petFee
+                                            FareBreakdownRow("Pet Friendly Fee", "+£%.2f".format(petFee), valueColor = AnyRollerBlue)
+                                        }
+                                        val effAbandonFee = ride.abandonmentFee.takeIf { it > 0.0 }
+                                            ?: if (ride.status.equals("rider_abandoned", ignoreCase = true)) state.platformConfig.abandonmentFee else 0.0
+                                        if (effAbandonFee > 0.0) {
+                                            FareBreakdownRow("Abandonment Fee", "+£%.2f".format(effAbandonFee), valueColor = AnyRollerOrange)
                                         }
                                         FareBreakdownRow("Payment Method", ride.paymentMethod.uppercase())
                                         HorizontalDivider(color = AnyRollerBorder, modifier = Modifier.padding(vertical = 2.dp))

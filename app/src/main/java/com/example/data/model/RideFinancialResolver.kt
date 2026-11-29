@@ -14,7 +14,9 @@ import kotlin.math.round
  */
 data class FallbackFareConfig(
     val commissionRate: Double? = null,
-    val fixedTripFee: Double? = null
+    val fixedTripFee: Double? = null,
+    val maxTipGbp: Double = 50.0,
+    val abandonmentFee: Double = 5.0
 )
 
 data class RideFinancialSummary(
@@ -39,7 +41,8 @@ fun resolveRideFinancialSummary(
     ride: RideRequest,
     fallbackFareConfig: FallbackFareConfig? = null
 ): RideFinancialSummary {
-    val tipAmount = max(0.0, round2(ride.tipAmount))
+    val effectiveTipCap = (fallbackFareConfig?.maxTipGbp ?: 50.0).coerceIn(0.0, 50.0)
+    val tipAmount = round2(ride.tipAmount.coerceIn(0.0, effectiveTipCap))
 
     val defaultRate = when {
         ride.appliedCommissionRate != null -> max(0.0, min(1.0, ride.appliedCommissionRate))
@@ -96,7 +99,7 @@ fun resolveRideFinancialSummary(
         hasEstimatedFallback = true
         var est = estimateNum?.let { max(0.0, round2(it)) } ?: 0.0
         if (ride.status == "rider_abandoned" && est <= 0.0) {
-            est = 5.0
+            est = ride.abandonmentFee.takeIf { it > 0.0 } ?: (fallbackFareConfig?.abandonmentFee ?: 5.0)
         }
         baseFare = est
         totalFarePaid = round2(baseFare + tipAmount)

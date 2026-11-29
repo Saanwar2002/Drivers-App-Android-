@@ -57,6 +57,8 @@ data class DriverProfile(
     val avgResponseSeconds: Double = 4.2,
     val totalRides: Int = 0,
     val stripeAccountId: String? = null,
+    val chargesEnabled: Boolean? = null,
+    val payoutsEnabled: Boolean? = null,
     val pendingPlatformFees: Double = 0.0,
     val subscriptionType: String? = null,
     val subscriptionStatus: String? = null,
@@ -205,10 +207,21 @@ data class RideRequest(
     val isModifiedByPassenger: Boolean = false,
     val cancelledBy: String? = null,
     val cancellationFee: Double = 0.0,
+    val isPriority: Boolean = false,
     val priorityFee: Double = 0.0,
+    val isPetFriendly: Boolean = false,
+    val petFee: Double = 0.0,
     val abandonmentFee: Double = 0.0,
     val cashCollected: Double? = null,
-    val unpaidBalance: Double = 0.0
+    val unpaidBalance: Double = 0.0,
+    val declinedBy: List<String> = emptyList(),
+    val dispatchMode: String? = null,
+    val journeyRevision: Int = 0,
+    val previousFareEstimate: Double? = null,
+    val fareDeltaGbp: Double? = null,
+    val lastPassengerEditSummary: String? = null,
+    val routePricingMode: String? = null,
+    val stopCount: Int = 0
 )
 
 @Keep
@@ -290,27 +303,44 @@ data class VehicleTypeConfig(
     val multiplier: Double = 1.0
 )
 
+fun normalizeLegacyVehicleCategory(raw: String): String = when (raw.trim().lowercase()) {
+    "mpv" -> "6seater"
+    "van" -> "8seater"
+    "vip" -> "luxury"
+    "" -> "standard"
+    else -> raw.trim().lowercase()
+}
+
 fun defaultVehicleTypes(): List<VehicleTypeConfig> = listOf(
     VehicleTypeConfig("standard", "Standard", 1.0),
+    VehicleTypeConfig("electric", "Electric (EV)", 1.15),
     VehicleTypeConfig("executive", "Executive", 1.5),
-    VehicleTypeConfig("mpv", "XL (6-Seater)", 1.4),
-    VehicleTypeConfig("van", "Pro Van", 1.8),
-    VehicleTypeConfig("vip", "VIP Luxury", 2.2)
+    VehicleTypeConfig("luxury", "Luxury / VIP", 2.2),
+    VehicleTypeConfig("6seater", "6-Seater XL", 1.4),
+    VehicleTypeConfig("8seater", "8-Seater Minibus", 2.0),
+    VehicleTypeConfig("wav", "Wheelchair Accessible", 2.5)
 )
 
 @Keep
 data class RidePlatformConfig(
-    val baseFare: Double = 2.5,
-    val distanceRate: Double = 1.2,
+    val baseFare: Double = 3.5,
+    val distanceRate: Double = 1.3,
     val timeRate: Double = 0.15,
     val waitRatePerMinute: Double = 0.25,
     val minFare: Double = 5.0,
     val priorityFee: Double = 3.0,
+    val petFee: Double = 3.0,
+    val maxTipGbp: Double = 50.0,
     val commissionRate: Double = 0.12,
     val goldCommissionRate: Double = 0.10,
     val fixedTripFee: Double = 0.0,
     val maxDailyDriverHours: Double = 10.0,
+    val freeWaitMinutes: Int = 3,
     val freeWaitSeconds: Int = 180,
+    val driverWaitTimeLimitMins: Int = 5,
+    val abandonmentFee: Double = 5.0,
+    val maxPendingPlatformFeesGbp: Double = 50.0,
+    val allowMidJourneyEdits: Boolean = true,
     val dispatchRadiusMiles: Double = 15.0,
     val dispatchTimeoutSeconds: Int = 15,
     val autoDispatchEnabled: Boolean = true,
@@ -337,7 +367,8 @@ data class GlobalPlatformStatus(
     val maintenanceMessage: String? = null,
     val taxiComingSoon: Boolean = false,
     val taxiComingSoonTitle: String? = null,
-    val taxiComingSoonMessage: String? = null
+    val taxiComingSoonMessage: String? = null,
+    val requiredTermsVersion: String? = null
 )
 
 @Keep
@@ -381,5 +412,14 @@ data class IncomingOfferPush(
     val vehicleCategory: String,
     val distanceMiles: Double,
     val offeredAtMs: Long,
-    val expiresAtMs: Long
+    val expiresAtMs: Long,
+    val isPriority: Boolean = false,
+    val isPetFriendly: Boolean = false,
+    val priorityFee: Double = 0.0,
+    val petFee: Double = 0.0,
+    val stopCount: Int = 0,
+    val passengerRating: Double = 4.9,
+    val paymentMethod: String = "card",
+    val hasCardOnFile: Boolean = false,
+    val dispatchMode: String? = null
 )

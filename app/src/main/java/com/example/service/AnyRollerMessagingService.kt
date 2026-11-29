@@ -206,6 +206,12 @@ class AnyRollerMessagingService : FirebaseMessagingService() {
                 val now = System.currentTimeMillis()
                 val offeredAt = data["offeredAtMs"]?.toLongOrNull() ?: now
                 val expiresAt = data["expiresAtMs"]?.toLongOrNull() ?: (now + 15_000L)
+                val priorityFee = data["priorityFee"]?.toDoubleOrNull() ?: 0.0
+                val petFee = data["petFee"]?.toDoubleOrNull() ?: 0.0
+                val isPriority = data["isPriority"].equals("true", ignoreCase = true) || priorityFee > 0.0
+                val isPetFriendly = data["isPetFriendly"].equals("true", ignoreCase = true) ||
+                    data["petFriendly"].equals("true", ignoreCase = true) ||
+                    petFee > 0.0
                 val offer = IncomingOfferPush(
                     rideId = rideId,
                     pickupAddress = data["pickupAddress"] ?: "Nearby Pickup",
@@ -216,10 +222,19 @@ class AnyRollerMessagingService : FirebaseMessagingService() {
                     dropoffLng = data["dropoffLng"]?.toDoubleOrNull() ?: 0.0,
                     fareEstimate = data["fareEstimate"]?.toDoubleOrNull() ?: 0.0,
                     surgeMultiplier = data["surgeMultiplier"]?.toDoubleOrNull() ?: 1.0,
-                    vehicleCategory = data["vehicleCategory"] ?: "standard",
+                    vehicleCategory = com.example.data.model.normalizeLegacyVehicleCategory(data["vehicleCategory"] ?: "standard"),
                     distanceMiles = data["distanceMiles"]?.toDoubleOrNull() ?: 0.0,
                     offeredAtMs = offeredAt,
-                    expiresAtMs = expiresAt
+                    expiresAtMs = expiresAt,
+                    isPriority = isPriority,
+                    isPetFriendly = isPetFriendly,
+                    priorityFee = priorityFee,
+                    petFee = petFee,
+                    stopCount = data["stopCount"]?.toIntOrNull() ?: data["stopsCount"]?.toIntOrNull() ?: 0,
+                    passengerRating = data["passengerRating"]?.toDoubleOrNull() ?: 4.9,
+                    paymentMethod = data["paymentMethod"] ?: "card",
+                    hasCardOnFile = data["hasCardOnFile"].equals("true", ignoreCase = true),
+                    dispatchMode = data["dispatchMode"]
                 )
                 UrgentPushEventBus.emit(UrgentPushEvent.RideOffer(offer))
                 // Show high-priority heads-up banner whenever app is backgrounded OR shrunk in PiP over Google Maps/Waze
@@ -234,6 +249,50 @@ class AnyRollerMessagingService : FirebaseMessagingService() {
                         timeoutMs = (offer.expiresAtMs - now).coerceIn(5_000L, 60_000L)
                     )
                 }
+            }
+
+            "ride_journey_updated" -> {
+                val revision = data["journeyRevision"]?.toIntOrNull() ?: 0
+                val fareEstimate = data["fareEstimate"]?.toDoubleOrNull()
+                val fareDelta = data["fareDeltaGbp"]?.toDoubleOrNull()
+                val dropoff = data["dropoff"] ?: data["dropoffAddress"]
+                val dropoffLat = data["dropoffLat"]?.toDoubleOrNull()
+                val dropoffLng = data["dropoffLng"]?.toDoubleOrNull()
+                val stopsCount = data["stopsCount"]?.toIntOrNull() ?: data["stopCount"]?.toIntOrNull()
+                val editSummary = data["editSummary"] ?: data["lastPassengerEditSummary"]
+                if (rideId.isNotBlank()) {
+                    UrgentPushEventBus.emit(
+                        UrgentPushEvent.JourneyUpdated(
+                            rideId = rideId,
+                            journeyRevision = revision,
+                            fareEstimate = fareEstimate,
+                            fareDeltaGbp = fareDelta,
+                            dropoff = dropoff,
+                            dropoffLat = dropoffLat,
+                            dropoffLng = dropoffLng,
+                            stopsCount = stopsCount,
+                            editSummary = editSummary
+                        )
+                    )
+                }
+                val title = message.notification?.title ?: data["title"] ?: "Journey Updated by Passenger"
+                val body = message.notification?.body
+                    ?: editSummary
+                    ?: data["body"]
+                    ?: "Destination or stops updated — check updated route & fare."
+                showStandardNotification(title, body, rideId, highPriority = true)
+            }
+
+            "ride_tip_added" -> {
+                val tipAmount = (data["tipAmount"]?.toDoubleOrNull() ?: 0.0).coerceIn(0.0, 50.0)
+                if (rideId.isNotBlank() && tipAmount > 0.0) {
+                    UrgentPushEventBus.emit(UrgentPushEvent.TipAdded(rideId = rideId, tipAmount = tipAmount))
+                }
+                val title = message.notification?.title ?: data["title"] ?: "Passenger Added a Tip!"
+                val body = message.notification?.body
+                    ?: data["body"]
+                    ?: "You received a £%.2f tip (100%% yours).".format(tipAmount)
+                showStandardNotification(title, body, rideId, highPriority = true)
             }
 
             "ride_cancelled", "ride_expired" -> {
@@ -268,7 +327,12 @@ class AnyRollerMessagingService : FirebaseMessagingService() {
         }
     }
 
-    private fun showStandardNotification(title: String, body: String, rideId: String) {
+    private fun showStandardNotification(
+        title: String,
+        body: String,
+        rideId: String,
+        highPriority: Boolean = false
+    ) {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             if (rideId.isNotBlank()) putExtra(EXTRA_CHAT_RIDE_ID, rideId)
@@ -283,7 +347,8 @@ class AnyRollerMessagingService : FirebaseMessagingService() {
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
             .setContentText(body)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(if (highPriority) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()

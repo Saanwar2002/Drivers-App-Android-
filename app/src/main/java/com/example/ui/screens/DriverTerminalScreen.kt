@@ -13,6 +13,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -38,6 +40,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -49,6 +52,7 @@ import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CarCrash
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Construction
 import androidx.compose.material.icons.rounded.CurrencyPound
@@ -124,6 +128,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.service.ExternalIntentHelpers
 import com.example.service.GeocoderHelper
+import com.example.ui.components.DocumentReminderBanner
 import java.util.Calendar
 import com.example.ui.theme.ANYROLLER_DARK_MAP_STYLE_JSON
 import com.example.ui.theme.AnyRollerBgPrimary
@@ -136,8 +141,12 @@ import com.example.ui.theme.AnyRollerOrange
 import com.example.ui.theme.AnyRollerRed
 import com.example.ui.theme.AnyRollerTextMuted
 import com.example.ui.theme.AnyRollerTextPrimary
+import com.example.ui.theme.JetBrainsMonoFont
 import com.example.ui.theme.LockedHudBlueText
 import com.example.ui.theme.LockedHudWhiteShadow
+import com.example.ui.theme.PaymentSuccessBannerGreen
+import com.example.ui.theme.PaymentSuccessBannerGreenDark
+import com.example.ui.theme.PaymentUnpaidBannerAmber
 import com.example.ui.theme.SpaceGroteskFont
 import com.example.viewmodel.DriverOverlayRoute
 import com.example.viewmodel.DriverTab
@@ -405,6 +414,199 @@ fun DriverTerminalRoot(
                     onDismiss = { viewModel.setChatSheetVisible(false) }
                 )
             }
+
+            if (state.showGoOnlineDocumentWarning) {
+                val summary = state.documentCompliance
+                val accent = if (summary.hasExpiredOrRejected) AnyRollerRed else AnyRollerOrange
+                AlertDialog(
+                    onDismissRequest = { viewModel.dismissGoOnlineDocumentWarning() },
+                    containerColor = AnyRollerBgSecondary,
+                    title = {
+                        Text(
+                            text = summary.primaryHeadline,
+                            color = accent,
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Some required UK PHV compliance documents need attention before driving:",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AnyRollerTextPrimary
+                            )
+                            summary.items.forEach { item ->
+                                Text(
+                                    text = "• ${item.shortDescription()}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AnyRollerTextMuted
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                viewModel.dismissGoOnlineDocumentWarning()
+                                viewModel.openOverlay(DriverOverlayRoute.DOCUMENTS)
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AnyRollerGreen,
+                                contentColor = AnyRollerBgPrimary
+                            ),
+                            modifier = Modifier.testTag("go_online_open_docs_button")
+                        ) {
+                            Text("Upload Documents", fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = {
+                                viewModel.toggleOnline(hasLocationPermission.value, bypassDocumentWarning = true)
+                            },
+                            modifier = Modifier.testTag("go_online_continue_anyway_button")
+                        ) {
+                            Text("Continue Online", color = AnyRollerTextMuted)
+                        }
+                    }
+                )
+            }
+
+            // Global 5-second Top Payment Confirmation Pop-Up Banner
+            // Floats over Review, Idle Map, AND newly promoted Stacked Jobs so the driver has instant confirmation
+            AnimatedVisibility(
+                visible = state.paymentConfirmedBanner != null,
+                enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
+                exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .widthIn(max = 560.dp)
+            ) {
+                state.paymentConfirmedBanner?.let { banner ->
+                    PaymentConfirmedTopBanner(
+                        banner = banner,
+                        onDismiss = { viewModel.dismissPaymentConfirmedBanner() }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PaymentConfirmedTopBanner(
+    banner: com.example.viewmodel.PaymentConfirmedBanner,
+    onDismiss: () -> Unit
+) {
+    val accentColor = if (banner.isUnpaidBalance) PaymentUnpaidBannerAmber else PaymentSuccessBannerGreen
+    val secondaryTextColor = if (banner.isUnpaidBalance) PaymentUnpaidBannerAmber else PaymentSuccessBannerGreenDark
+    val progress = remember(banner.id) { Animatable(1f) }
+    LaunchedEffect(banner.id) {
+        progress.snapTo(1f)
+        progress.animateTo(
+            targetValue = 0f,
+            animationSpec = tween(durationMillis = 5000, easing = LinearEasing)
+        )
+    }
+
+    val titleText = when {
+        banner.isUnpaidBalance -> "Last Job Finalized • Unpaid Balance Logged"
+        banner.isStripeDeposit -> "Payment Received • Deposited to Stripe"
+        else -> "Last Job Paid • Cash Confirmed"
+    }
+    val subtitleText = buildString {
+        append("Total Fare £%.2f".format(banner.totalFareGbp))
+        if (!banner.isUnpaidBalance) {
+            append("  •  Your Payout £%.2f".format(banner.driverEarningsGbp))
+            if (banner.tipAmountGbp > 0.009) {
+                append(" (+£%.2f tip)".format(banner.tipAmountGbp))
+            }
+        }
+    }
+
+    Surface(
+        color = Color.White,
+        shape = RoundedCornerShape(18.dp),
+        shadowElevation = 14.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(2.dp, accentColor, RoundedCornerShape(18.dp))
+            .testTag("payment_confirmed_top_banner")
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, top = 12.dp, bottom = 10.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(accentColor.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (banner.isUnpaidBalance) Icons.Rounded.WarningAmber else Icons.Rounded.CheckCircle,
+                        contentDescription = if (banner.isUnpaidBalance) "Unpaid balance logged" else "Payment received",
+                        tint = accentColor,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = titleText,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = accentColor,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = subtitleText,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = JetBrainsMonoFont,
+                        color = accentColor,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    if (banner.isStripeDeposit) {
+                        Text(
+                            text = "Confirmed & credited to your Stripe account",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = secondaryTextColor,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("dismiss_payment_confirmed_banner_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss payment confirmation",
+                        tint = secondaryTextColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            LinearProgressIndicator(
+                progress = { progress.value },
+                color = accentColor,
+                trackColor = accentColor.copy(alpha = 0.18f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.5.dp)
+            )
         }
     }
 }
@@ -1155,6 +1357,16 @@ private fun TerminalMapCockpit(
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    // Dismissible once-per-24h Document Compliance Reminder (ONLY when IDLE)
+                    if (state.showDocumentReminderBanner) {
+                        DocumentReminderBanner(
+                            summary = state.documentCompliance,
+                            onOpenDocuments = { viewModel.openOverlay(DriverOverlayRoute.DOCUMENTS) },
+                            onDismissFor24Hours = { viewModel.dismissDocumentReminderBanner() },
+                            bannerTestTag = "idle_document_reminder_banner"
+                        )
+                    }
+
                     // Subtle Fatigue Break Reminder (ONLY when IDLE, never over active ride map)
                     if (state.fatigueReminderActive && state.isOnline && !state.isOnBreak) {
                         Surface(

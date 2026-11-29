@@ -163,7 +163,12 @@ fun DriverEarningsScreen(
                 .sumOf {
                     resolveRideFinancialSummary(
                         it,
-                        FallbackFareConfig(state.activeCommissionRate, state.platformConfig.fixedTripFee)
+                        FallbackFareConfig(
+                            commissionRate = state.activeCommissionRate,
+                            fixedTripFee = state.platformConfig.fixedTripFee,
+                            maxTipGbp = state.platformConfig.maxTipGbp,
+                            abandonmentFee = state.platformConfig.abandonmentFee
+                        )
                     ).driverEarnings
                 }
             labels += dayFmt.format(dayStart.time)
@@ -397,8 +402,24 @@ fun DriverEarningsScreen(
                     Text("Stripe Connect Payouts", style = MaterialTheme.typography.titleMedium, color = AnyRollerTextPrimary)
                 }
 
-                val isConnected = state.stripeAccountStatus.connected || !state.profile.stripeAccountId.isNullOrBlank()
-                if (isConnected) {
+                val hasStripeAccount = state.stripeAccountStatus.connected || !state.profile.stripeAccountId.isNullOrBlank()
+                val isStripeVerified = state.isStripeFullyVerified
+                if (hasStripeAccount && !isStripeVerified) {
+                    Text(
+                        "Your Stripe Express account needs identity/bank verification before automatic card payouts can run.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AnyRollerOrange
+                    )
+                    Button(
+                        onClick = { viewModel.launchStripeConnectOnboarding() },
+                        enabled = !state.isBusy,
+                        colors = ButtonDefaults.buttonColors(containerColor = AnyRollerOrange, contentColor = AnyRollerBgPrimary),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("stripe_finish_verification_button")
+                    ) {
+                        Text("Finish Stripe Verification", fontWeight = FontWeight.ExtraBold)
+                    }
+                } else if (isStripeVerified) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Column {
                             Text("Available", style = MaterialTheme.typography.labelSmall, color = AnyRollerTextMuted)
@@ -457,36 +478,60 @@ fun DriverEarningsScreen(
             }
         }
 
-        // Pending Platform Fees Settlement Card (for Cash trips)
-        if (pendingFees > 0.0) {
+        // Pending Platform Fees Settlement Card (for Cash trips + £50 dispatch-paused guardrail)
+        val maxFeeCap = state.feeStatus.maxPendingPlatformFeesGbp
+            .takeIf { it > 0.0 } ?: state.platformConfig.maxPendingPlatformFeesGbp.coerceAtLeast(1.0)
+        val isDispatchPausedForFees = state.feeStatus.dispatchPaused || pendingFees >= maxFeeCap
+        if (pendingFees > 0.0 || isDispatchPausedForFees) {
             Surface(
-                color = AnyRollerRed.copy(alpha = 0.12f),
+                color = AnyRollerRed.copy(alpha = if (isDispatchPausedForFees) 0.2f else 0.12f),
                 shape = RoundedCornerShape(20.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .border(1.dp, AnyRollerRed.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+                    .border(
+                        width = if (isDispatchPausedForFees) 1.5.dp else 1.dp,
+                        color = AnyRollerRed.copy(alpha = if (isDispatchPausedForFees) 0.85f else 0.45f),
+                        shape = RoundedCornerShape(20.dp)
+                    )
             ) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Pending Platform Fees", style = MaterialTheme.typography.titleSmall, color = AnyRollerRed)
-                        Text(
-                            "£%.2f owed from cash trips".format(pendingFees),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AnyRollerTextPrimary
-                        )
-                    }
-                    Button(
-                        onClick = { viewModel.launchSettlePlatformFees() },
-                        colors = ButtonDefaults.buttonColors(containerColor = AnyRollerRed, contentColor = Color.White),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.testTag("settle_fees_button")
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Settle Now", fontWeight = FontWeight.Bold)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isDispatchPausedForFees) "Dispatch Paused — Cash Fee Cap" else "Pending Platform Fees",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = AnyRollerRed,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                "£%.2f owed from cash trips (cap £%.0f)".format(pendingFees, maxFeeCap),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AnyRollerTextPrimary
+                            )
+                        }
+                        Button(
+                            onClick = { viewModel.launchSettlePlatformFees() },
+                            colors = ButtonDefaults.buttonColors(containerColor = AnyRollerRed, contentColor = Color.White),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("settle_fees_button")
+                        ) {
+                            Text("Settle Now", fontWeight = FontWeight.Bold)
+                        }
                     }
+                    Text(
+                        text = if (isDispatchPausedForFees) {
+                            "Dispatch paused (£%.0f cash fee cap) — settle now to resume rides.".format(maxFeeCap)
+                        } else {
+                            "Auto-deducted from card trips, or settle anytime."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isDispatchPausedForFees) AnyRollerRed else AnyRollerTextSecondary,
+                        fontWeight = if (isDispatchPausedForFees) FontWeight.Bold else FontWeight.Normal
+                    )
                 }
             }
         }
